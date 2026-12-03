@@ -1,4 +1,4 @@
-From 2fbc078c3bb9be03276fb49b750d8a0624f82a6d Mon Sep 17 00:00:00 2001
+From b19d621864fc3e1df31fb668ddae6e65f1c3a9e9 Mon Sep 17 00:00:00 2001
 From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
 Date: Wed, 2 Dec 2026 13:26:05 -0700
 Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
@@ -79,13 +79,19 @@ This replaces an earlier port of the rsync-patches detect-renamed work by
 Matt McCutchen, which staged hard links in the partial-dir and patched them
 in place.  That could modify other links to the old file and its backups,
 corrupted memory with --checksum, and changed modes without --delete.
+
+A read-only basis that is hard-linked to its new name must not be chmod'd
+writable before its old name is deleted: the shared inode would make the new
+file writable and the next run would report a spurious .f...p..... change.
+Unlinking needs no write permission, so the delete path now skips that chmod
+for a deferred basis, and drops DEL_NO_UID_WRITE when a deletion is deferred.
 ---
  Makefile.in                            |    2 +-
  NEWS.md                                |    6 +
  compat.c                               |    3 +-
  configure.ac                           |    5 +-
- delete.c                               |    6 +
- fuzzytree.c                            | 1538 ++++++++++++++++++++++++
+ delete.c                               |   15 +-
+ fuzzytree.c                            | 1557 ++++++++++++++++++++++++
  generator.c                            |  128 +-
  main.c                                 |   13 +-
  options.c                              |   19 +
@@ -94,9 +100,9 @@ corrupted memory with --checksum, and changed modes without --delete.
  rsync.h                                |    4 +
  syscall.c                              |   20 +
  t_stub.c                               |    9 +
- testsuite/tests/transfer/fuzzy-tree.py |  437 +++++++
+ testsuite/tests/transfer/fuzzy-tree.py |  453 +++++++
  util1.c                                |   13 +
- 16 files changed, 2484 insertions(+), 14 deletions(-)
+ 16 files changed, 2526 insertions(+), 16 deletions(-)
  create mode 100644 fuzzytree.c
  create mode 100644 testsuite/tests/transfer/fuzzy-tree.py
 
@@ -175,7 +181,7 @@ index 07ddc54f..2d8821a0 100644
      fchmod fstat ftruncate strchr readlink link utime utimes lutimes strftime \
      chflags getattrlist mktime innetgr linkat mknodat mkfifoat \
 diff --git a/delete.c b/delete.c
-index 024b5fd6..a0d3dda6 100644
+index 024b5fd6..87a6f542 100644
 --- a/delete.c
 +++ b/delete.c
 @@ -26,6 +26,7 @@ extern int am_root;
@@ -186,24 +192,40 @@ index 024b5fd6..a0d3dda6 100644
  extern char *backup_dir;
  extern char *backup_suffix;
  extern int backup_suffix_len;
-@@ -254,6 +255,11 @@ static enum delret delete_item_with_stat(char *fbuf, uint16 mode, uint16 flags,
+@@ -197,7 +198,11 @@ static enum delret delete_dir_contents(char *fname, uint16 flags, BOOL back_up_d
+ 				ret = DR_NOT_EMPTY;
+ 			continue;
+ 		}
+-		if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US)
++		/* A deferred --fuzzy-tree basis is still hard-linked to its new
++		 * name: chmod before unlink would change the new file's mode too.
++		 * Unlinking needs no write permission on the file. */
++		if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US
++		    && !(fuzzy_tree && fuzzy_tree_is_deferred_basis(fname, fp->mode)))
+ 			restore_mode = del_chmod(fname, fp->mode | S_IWUSR) == 0 && back_up;
+ 		/* Save stack by recursing to ourself directly. */
+ 		if (S_ISDIR(fp->mode)
+@@ -254,7 +259,13 @@ static enum delret delete_item_with_stat(char *fbuf, uint16 mode, uint16 flags,
  			fbuf, (int)mode, (int)flags);
  	}
  
+-	if (flags & DEL_NO_UID_WRITE)
 +	/* A --fuzzy-tree basis (or a directory holding one) is deleted at the
 +	 * end of the transfer, once it is no longer needed. */
 +	if (fuzzy_tree && fuzzy_tree_defer_delete(fbuf, mode, flags))
 +		return DR_SUCCESS;
 +
- 	if (flags & DEL_NO_UID_WRITE)
++	if ((flags & DEL_NO_UID_WRITE)
++	    && !(fuzzy_tree && fuzzy_tree_is_deferred_basis(fbuf, mode)))
  		restore_mode = del_chmod(fbuf, mode | S_IWUSR) == 0 && backup_stat;
  
+ 	if (S_ISDIR(mode) && !(flags & DEL_DIR_IS_EMPTY)) {
 diff --git a/fuzzytree.c b/fuzzytree.c
 new file mode 100644
-index 00000000..f1575797
+index 00000000..38e7ea8e
 --- /dev/null
 +++ b/fuzzytree.c
-@@ -0,0 +1,1538 @@
+@@ -0,0 +1,1557 @@
 +/*
 + * Support for --fuzzy-tree: alternate basis files from anywhere in the
 + * destination tree.
@@ -1703,10 +1725,29 @@ index 00000000..f1575797
 +	if (!(d->path = strdup(fbuf)))
 +		out_of_memory("fuzzy_tree_defer_delete");
 +	d->mode = mode;
-+	d->flags = flags;
++	/* When the deletion is flushed later the basis may still be
++	 * hard-linked to its new name: drop DEL_NO_UID_WRITE so delete_item()
++	 * does not chmod it writable (which would change the new file too). */
++	d->flags = flags & ~DEL_NO_UID_WRITE;
 +	if (DEBUG_GTE(DEL, 1))
 +		rprintf(FINFO, "fuzzy-tree: deferring deletion of %s\n", d->path);
 +	return 1;
++}
++
++/* Does delete_item() defer the deletion of this regular file?  Used by the
++ * delete scan to avoid a chmod-before-unlink on a basis that is still
++ * hard-linked to its new name: unlink needs no write permission, and the
++ * chmod would change the mode of the new file too.  The busy list stays
++ * populated through the deferred-deletion flush. */
++int fuzzy_tree_is_deferred_basis(const char *fbuf, uint16 mode)
++{
++	const char *p = fbuf;
++
++	if (!S_ISREG(mode))
++		return 0;
++	while (p[0] == '.' && p[1] == '/')
++		p += 2;
++	return busy_has(p, 0);
 +}
 +
 +/* Non-zero once any deletion was deferred.  This stays set after the
@@ -2577,10 +2618,10 @@ index 20427293..e04cf489 100644
 +}
 diff --git a/testsuite/tests/transfer/fuzzy-tree.py b/testsuite/tests/transfer/fuzzy-tree.py
 new file mode 100644
-index 00000000..b006c94d
+index 00000000..f04e6779
 --- /dev/null
 +++ b/testsuite/tests/transfer/fuzzy-tree.py
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,453 @@
 +#!/usr/bin/env python3
 +# Test --fuzzy-tree: a missing file may be created from a file found anywhere
 +# in the destination tree.
@@ -2717,6 +2758,22 @@ index 00000000..b006c94d
 +expect(not (DST / 'old').exists(), '2: old directory was not deleted', p)
 +if TOUCHED_STATS:
 +    expect(touched(p) == 0, '2: data blocks were written for a link', p)
++
++# 2b. A read-only extraneous basis is hard-linked under --delete: the
++#     chmod-before-unlink in the delete path used to turn the new name into
++#     0644, so the next run reported a spurious .f...p..... change.
++for delete in (('--delete',), ('--delete-before',), ('--delete-after',)):
++    fresh()
++    write(DST / 'old' / 'r.dat', data(3))
++    write(SRC / 'new' / 'r.dat', data(3))
++    os.chmod(DST / 'old' / 'r.dat', 0o444)
++    os.chmod(SRC / 'new' / 'r.dat', 0o444)
++    p = rsync(*delete)
++    expect('(link)' in p.stdout, f'2b{delete}: read-only basis not linked', p)
++    expect((DST / 'new' / 'r.dat').stat().st_mode & 0o777 == 0o444,
++           f'2b{delete}: new file mode changed', p)
++    p2 = rsync('-n', *delete)
++    expect('.f' not in p2.stdout, f'2b{delete}: spurious metadata change', p2)
 +
 +# 3. Moved and edited (different mtime): a read-only delta basis.
 +for delete in ((), ('--delete',), ('--delete-before',), ('--delete-delay',), ('--delete-after',)):
@@ -3071,5 +3128,5 @@ index 9a5580f5..03e7315f 100644
  	/* Read the source xattrs through the held source fd (ifd) and set them
  	 * through ofd while both are still held, so a parent-symlink race can't
 -- 
-2.43.0
+2.56.1
 
