@@ -2,12 +2,13 @@
 
 ## Purpose
 
-`src/rsync/testsuite/fuzzy-tree_test.py` is the CI regression test.  This
-plan covers deeper local validation with realistic data sizes, write
-measurement on ext4
-and on a reflink filesystem, option interactions, peers of other versions,
-daemons, and driving the feature through qt-rsync.  Everything here is
-scripted under `tests/`; each script takes the binary under test in `R`.
+`rsync/testsuite/fuzzy-tree_test.py` (or `testsuite/tests/transfer/fuzzy-tree.py`
+on master) is the CI regression test.  This plan covers deeper local validation
+with realistic data sizes, write measurement on ext4 and on a reflink
+filesystem, option interactions, peers of other versions, daemons, and driving
+the feature through qt-rsync.  Everything here is scripted under `tests/`; each
+script takes the binary under test in `R`.  `./test.sh --quick` runs the
+non-GUI groups automatically; `./test.sh --full` adds scale and perf runs.
 
 ## 0. Setup
 

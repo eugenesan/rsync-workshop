@@ -18,8 +18,9 @@
 #   JOBS          parallel make jobs (default 8)
 #   CCACHE_DIR    ccache directory (default $HOME/.cache/ccache)
 #
-# Package sources (.dsc, orig.tar.xz, debian.tar.xz) must exist in build/;
-# they are intentionally not tracked by git.
+# With --deb, the orig tarball is regenerated from the rsync submodule with
+# git archive, and the debian/ directory is unpacked from the tracked tarball
+# in pkg/.  The resulting source and binary packages are written to build/.
 
 set -eu
 
@@ -31,12 +32,22 @@ case "${1:-}" in
         TARGET=3.5.2+ds1
         DIR="$BUILD/rsync-3.5.2+ds1"
         DSC="$BUILD/rsync_3.5.2+ds1-2ubuntu0.26.04.1~eugenesan~resolute1.dsc"
+        ARCHIVE_REF=v3.5.2
+        ARCHIVE_PREFIX=rsync-3.5.2/
+        ARCHIVE_DIR=rsync-3.5.2
+        DEBIAN_TAR="$ROOT/pkg/rsync_3.5.2+ds1-2ubuntu0.26.04.1~eugenesan~resolute1.debian.tar.xz"
+        ORIG="$BUILD/rsync_3.5.2+ds1.orig.tar.xz"
         RUNNER=runtests.py
         ;;
     master|master-ub|4.0.0|4.0.0+ds1)
         TARGET=master
         DIR="$BUILD/rsync-4.0.0+ds1"
         DSC="$BUILD/rsync_4.0.0+ds1-0ubuntu0.26.04.1~eugenesan~resolute1.dsc"
+        ARCHIVE_REF=origin/master
+        ARCHIVE_PREFIX=rsync-4.0.0/
+        ARCHIVE_DIR=rsync-4.0.0
+        DEBIAN_TAR="$ROOT/pkg/rsync_4.0.0+ds1-0ubuntu0.26.04.1~eugenesan~resolute1.debian.tar.xz"
+        ORIG="$BUILD/rsync_4.0.0+ds1.orig.tar.xz"
         RUNNER=testsuite/runtests.py
         ;;
     *)
@@ -63,6 +74,29 @@ done
 
 export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ccache}"
 JOBS="${JOBS:-8}"
+
+reconstruct() {
+    [ -f "$DEBIAN_TAR" ] || {
+        echo "Missing Debian metadata: $DEBIAN_TAR" >&2
+        exit 1
+    }
+    [ -d "$ROOT/rsync/.git" ] || {
+        echo "Missing rsync submodule at $ROOT/rsync" >&2
+        exit 1
+    }
+    echo "==> regenerating $(basename "$ORIG") from rsync $ARCHIVE_REF"
+    git -C "$ROOT/rsync" archive --prefix="$ARCHIVE_PREFIX" "$ARCHIVE_REF" \
+        | xz -9 > "$ORIG"
+    rm -rf "$DIR"
+    (cd "$BUILD" && tar xf "$(basename "$ORIG")")
+    mv "$BUILD/$ARCHIVE_DIR" "$DIR"
+    echo "==> unpacking debian/ from $(basename "$DEBIAN_TAR")"
+    tar -xf "$DEBIAN_TAR" -C "$DIR"
+}
+
+if [ "$DO_DEB" -eq 1 ]; then
+    reconstruct
+fi
 
 if [ "$CLEAN" -eq 1 ]; then
     echo "==> removing $DIR"
@@ -96,16 +130,22 @@ case "$quilt_out" in
     *) printf '%s\n' "$quilt_out" >&2; exit 1 ;;
 esac
 
-if [ ! -f Makefile ]; then
-    echo "==> configuring $DIR"
-    ./configure --with-included-zlib=no --disable-md5-asm --with-rrsync
+if [ "$DO_DEB" -eq 1 ]; then
+    # Let dpkg-buildpackage do the configuring and compiling: a plain make
+    # first leaves build artifacts that dpkg-source -b cannot represent.
+    echo "==> dpkg-buildpackage"
+    dpkg-buildpackage -us -uc -d
+else
+    if [ ! -f Makefile ]; then
+        echo "==> configuring $DIR"
+        ./configure --with-included-zlib=no --disable-md5-asm --with-rrsync
+    fi
+    if [ -z "$TARGETS" ]; then
+        TARGETS="rsync check-progs"
+    fi
+    echo "==> make -j$JOBS $TARGETS"
+    make -j"$JOBS" $TARGETS
 fi
-
-if [ -z "$TARGETS" ]; then
-    TARGETS="rsync check-progs"
-fi
-echo "==> make -j$JOBS $TARGETS"
-make -j"$JOBS" $TARGETS
 
 if [ "$DO_TEST" -eq 1 ]; then
     echo "==> fuzzy-tree test"
@@ -115,9 +155,4 @@ if [ "$CHECK_ALL" -eq 1 ]; then
     echo "==> full test suite"
     make -j"$JOBS" check
 fi
-if [ "$DO_DEB" -eq 1 ]; then
-    echo "==> dpkg-buildpackage"
-    dpkg-buildpackage -us -uc -d
-fi
-
 echo "==> build complete: $TARGET ($DIR)"
