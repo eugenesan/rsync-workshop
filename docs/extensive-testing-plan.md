@@ -229,20 +229,24 @@ ASAN_OPTIONS=detect_leaks=0 R=$PWD/rsync tests/run-scenarios.sh --size-mb 2
 
 ## 8. qt-rsync
 
-qt-rsync now exposes the option: Settings → Advanced → Tree-basis detection
-has Disabled (default), Auto and Enabled.  Compare and Verify are unchanged,
-and qt-rsync passes neither `--whole-file` nor `--no-whole-file`.
+qt-rsync now exposes the option in Edit Profile → Transfer options → Fuzzy
+basis: Off (default), `--fuzzy`, `--fuzzy-tree` or Both. Compare and Verify
+are unchanged, and qt-rsync passes neither `--whole-file` nor
+`--no-whole-file`. The startup journal reports the resolved rsync path,
+version and whether `--fuzzy-tree` is supported.
 
 Run the checklist below twice, once with fixtures under `/tmp` (tmpfs/ext4
 class) and once under `/tmp2` (Btrfs reflink class):
 
 1. generate fixtures, copy a scenario into a disposable working directory,
    point the GUI at `<dir>/src` and `<dir>/dst` (for example with
-   `--dir-pair`), select the patched binary with `--rsync-path $R`, enable
-   Tree-basis detection, and turn on raw rsync logging;
+   `--dir-pair`), select the patched binary with `--rsync-path $R`, choose
+   `--fuzzy-tree` (or Both) in the profile's Transfer options, and turn on
+   raw rsync logging;
 2. start a comparison, open the review dialog (Synchronize / F8) and confirm
    the command has `--fuzzy-tree --info=copy1` and no whole-file flag; with
-   an unpatched local rsync even Enabled must omit the flag;
+   an unpatched local rsync the startup journal says "not supported" and the
+   flag is omitted;
 3. run a no-delete Update: the journal reports one `Tree basis: N match(es)`
    aggregate, the raw log contains the advisory `found tree basis:` lines and
    `cf+++++++++` / `>f+++++++++` records, and the synchronization run has no
