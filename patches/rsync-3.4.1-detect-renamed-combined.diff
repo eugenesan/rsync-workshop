@@ -1,0 +1,990 @@
+diff --git a/compat.c b/compat.c
+index 37d20f4..428fb37 100644
+--- a/compat.c
++++ b/compat.c
+@@ -50,6 +50,7 @@ extern int preserve_xattrs;
+ extern int xfer_flags_as_varint;
+ extern int need_messages_from_generator;
+ extern int delete_mode, delete_before, delete_during, delete_after;
++extern int detect_renamed;
+ extern int do_compression;
+ extern int do_compression_level;
+ extern int saw_stderr_opt;
+@@ -172,6 +173,7 @@ void set_allow_inc_recurse(void)
+ 		allow_inc_recurse = 0;
+ 	else if (!am_sender
+ 	 && (delete_before || delete_after
++	  || detect_renamed
+ 	  || delay_updates || prune_empty_dirs))
+ 		allow_inc_recurse = 0;
+ 	else if (am_server && strchr(client_info, 'i') == NULL)
+diff --git a/delete.c b/delete.c
+index 4a52122..084d3b9 100644
+--- a/delete.c
++++ b/delete.c
+@@ -22,9 +22,12 @@
+ 
+ #include "rsync.h"
+ 
++extern void look_for_rename(struct file_struct *, char *);
++
+ extern int am_root;
+ extern int make_backups;
+ extern int max_delete;
++extern int detect_renamed;
+ extern char *backup_dir;
+ extern char *backup_suffix;
+ extern int backup_suffix_len;
+@@ -44,6 +47,8 @@ static inline int is_backup_file(char *fn)
+  * its contents, otherwise just checks for content.  Returns DR_SUCCESS or
+  * DR_NOT_EMPTY.  Note that fname must point to a MAXPATHLEN buffer!  (The
+  * buffer is used for recursion, but returned unchanged.)
++ *
++ * Note: --detect-renamed may use this routine with DEL_NO_DELETIONS set!
+  */
+ static enum delret delete_dir_contents(char *fname, uint16 flags)
+ {
+@@ -63,7 +68,9 @@ static enum delret delete_dir_contents(char *fname, uint16 flags)
+ 	save_filters = push_local_filters(fname, dlen);
+ 
+ 	non_perishable_cnt = 0;
++	file_extra_cnt += SUM_EXTRA_CNT;
+ 	dirlist = get_dirlist(fname, dlen, 0);
++	file_extra_cnt -= SUM_EXTRA_CNT;
+ 	ret = non_perishable_cnt ? DR_NOT_EMPTY : DR_SUCCESS;
+ 
+ 	if (!dirlist->used)
+@@ -103,7 +110,8 @@ static enum delret delete_dir_contents(char *fname, uint16 flags)
+ 		if (S_ISDIR(fp->mode)) {
+ 			if (delete_dir_contents(fname, flags | DEL_RECURSE) != DR_SUCCESS)
+ 				ret = DR_NOT_EMPTY;
+-		}
++		} else if (detect_renamed && S_ISREG(fp->mode))
++			look_for_rename(fp, fname);
+ 		if (delete_item(fname, fp->mode, flags) != DR_SUCCESS)
+ 			ret = DR_NOT_EMPTY;
+ 	}
+@@ -126,6 +134,8 @@ static enum delret delete_dir_contents(char *fname, uint16 flags)
+  *
+  * Note that fbuf must point to a MAXPATHLEN buffer if the mode indicates it's
+  * a directory! (The buffer is used for recursion, but returned unchanged.)
++ *
++ * Also note: --detect-renamed may use this routine with DEL_NO_DELETIONS set!
+  */
+ enum delret delete_item(char *fbuf, uint16 mode, uint16 flags)
+ {
+@@ -153,6 +163,11 @@ enum delret delete_item(char *fbuf, uint16 mode, uint16 flags)
+ 		/* OK: try to delete the directory. */
+ 	}
+ 
++	/* The rename scan piggybacks on the delete scan; don't actually delete
++	 * anything when we're only looking for alternate basis files. */
++	if (flags & DEL_NO_DELETIONS)
++		return DR_SUCCESS;
++
+ 	if (!(flags & DEL_MAKE_ROOM) && max_delete >= 0 && stats.deleted_files >= max_delete) {
+ 		skipped_deletes++;
+ 		return DR_AT_LIMIT;
+diff --git a/flist.c b/flist.c
+index 91d20a1..5319662 100644
+--- a/flist.c
++++ b/flist.c
+@@ -64,6 +64,7 @@ extern int non_perishable_cnt;
+ extern int prune_empty_dirs;
+ extern int copy_links;
+ extern int copy_unsafe_links;
++extern int detect_renamed;
+ extern int protocol_version;
+ extern int sanitize_paths;
+ extern int munge_symlinks;
+@@ -132,6 +133,8 @@ static int64 tmp_dev = -1, tmp_ino;
+ #endif
+ static char tmp_sum[MAX_DIGEST_LEN];
+ 
++struct file_list the_fattr_list;
++
+ #ifdef ST_MTIME_NSEC
+ /* Return st_mtim nsec if it is in the wire-valid range, else 0. */
+ static inline uint32 wire_mtime_nsec_from_stat(const STRUCT_STAT *stp)
+@@ -292,6 +295,48 @@ static inline int is_excluded(const char *fname, int is_dir, int filter_level)
+ 	return name_is_excluded(fname, is_dir ? NAME_IS_DIR : NAME_IS_FILE, filter_level);
+ }
+ 
++/* Sort the file list into the order used by the --detect-renamed search:
++ * length, then checksum (with --checksum) or mtime, then basename, then
++ * dirname.  Entries that cannot be alternate basis files sort first. */
++static int fattr_compare(const void *file1, const void *file2)
++{
++	struct file_struct *f1 = *(struct file_struct **)file1;
++	struct file_struct *f2 = *(struct file_struct **)file2;
++	int64 len1 = F_LENGTH(f1), len2 = F_LENGTH(f2);
++	int diff;
++
++	if (!F_IS_ACTIVE(f1) || !S_ISREG(f1->mode) || !len1) {
++		if (!F_IS_ACTIVE(f2) || !S_ISREG(f2->mode) || !len2)
++			return 0;
++		return 1;
++	}
++	if (!F_IS_ACTIVE(f2) || !S_ISREG(f2->mode) || !len2)
++		return -1;
++
++	/* Don't use diff for values that are longer than an int. */
++	if (len1 != len2)
++		return len1 < len2 ? -1 : 1;
++
++	if (always_checksum > 0) {
++		diff = u_memcmp(F_SUM(f1), F_SUM(f2), flist_csum_len);
++		if (diff)
++			return diff;
++	} else if (f1->modtime != f2->modtime)
++		return f1->modtime < f2->modtime ? -1 : 1;
++
++	diff = u_strcmp(f1->basename, f2->basename);
++	if (diff)
++		return diff;
++
++	if (f1->dirname == f2->dirname)
++		return 0;
++	if (!f1->dirname)
++		return -1;
++	if (!f2->dirname)
++		return 1;
++	return u_strcmp(f1->dirname, f2->dirname);
++}
++
+ static void send_directory(int f, struct file_list *flist,
+ 			   char *fbuf, int len, int flags);
+ 
+@@ -2770,6 +2815,25 @@ struct file_list *recv_file_list(int f, int dir_ndx)
+ 	 * for a non-relative transfer in recv_file_entry(). */
+ 	flist_sort_and_clean(flist, relative_paths);
+ 
++	if (detect_renamed && flist->used) {
++		int j = flist->used;
++		the_fattr_list.used = j;
++		the_fattr_list.files = new_array(struct file_struct *, j);
++		if (!the_fattr_list.files)
++			out_of_memory("recv_file_list");
++		memcpy(the_fattr_list.files, flist->files,
++		       j * sizeof (struct file_struct *));
++		qsort(the_fattr_list.files, j,
++		      sizeof the_fattr_list.files[0], fattr_compare);
++		the_fattr_list.low = 0;
++		while (j-- > 0) {
++			struct file_struct *fp = the_fattr_list.files[j];
++			if (F_IS_ACTIVE(fp) && S_ISREG(fp->mode) && F_LENGTH(fp))
++				break;
++		}
++		the_fattr_list.high = j;
++	}
++
+ 	if (protocol_version < 30) {
+ 		/* Recv the io_error flag */
+ 		int err = read_int(f);
+diff --git a/generator.c b/generator.c
+index 09e276d..ea875b5 100644
+--- a/generator.c
++++ b/generator.c
+@@ -51,6 +51,7 @@ extern int delete_mode;
+ extern int delete_before;
+ extern int delete_during;
+ extern int delete_after;
++extern int detect_renamed;
+ extern int missing_args;
+ extern int msgdone_cnt;
+ extern int ignore_errors;
+@@ -99,12 +100,14 @@ extern uid_t our_uid;
+ extern char *tmpdir;
+ extern char *basis_dir[MAX_BASIS_DIRS+1];
+ extern struct file_list *cur_flist, *first_flist, *dir_flist;
++extern struct file_list the_fattr_list;
+ extern filter_rule_list filter_list, daemon_filter_list;
+ 
+ int maybe_ATTRS_REPORT = 0;
+ int maybe_ATTRS_ACCURATE_TIME = 0;
+ 
+ static dev_t dev_zero;
++static int unexplored_dirs = 1;
+ static int deldelay_size = 0, deldelay_cnt = 0;
+ static char *deldelay_buf = NULL;
+ static int deldelay_fd = -1;
+@@ -271,18 +274,136 @@ static void do_delayed_deletions(char *delbuf)
+ 		close(deldelay_fd);
+ }
+ 
++/* Search for a regular file that matches either (1) the size & modified
++ * time (plus the basename, if possible) or (2) the size & checksum.  If
++ * we find an exact match down to the dirname, return -1 because we found
++ * an up-to-date file in the transfer, not a renamed file. */
++static int fattr_find(struct file_struct *f, char *fname)
++{
++	int low = the_fattr_list.low, high = the_fattr_list.high;
++	int mid, ok_match = -1, good_match = -1;
++	struct file_struct *fmid;
++	int diff;
++
++	while (low <= high) {
++		mid = (low + high) / 2;
++		fmid = the_fattr_list.files[mid];
++		if (F_LENGTH(fmid) != F_LENGTH(f)) {
++			if (F_LENGTH(fmid) < F_LENGTH(f))
++				low = mid + 1;
++			else
++				high = mid - 1;
++			continue;
++		}
++		if (always_checksum > 0) {
++			/* We use the FLAG_FILE_SENT flag to indicate when we
++			 * have computed the checksum for an entry. */
++			if (!(f->flags & FLAG_FILE_SENT)) {
++				STRUCT_STAT st;
++				if (fmid->modtime == f->modtime
++				 && f_name_cmp(fmid, f) == 0)
++					return -1; /* assume we can't help */
++				memset(&st, 0, sizeof st);
++				st.st_size = F_LENGTH(f);
++				st.st_mtime = f->modtime;
++				file_checksum(fname, &st, F_SUM(f));
++				f->flags |= FLAG_FILE_SENT;
++			}
++			diff = u_memcmp(F_SUM(fmid), F_SUM(f), flist_csum_len);
++			if (diff) {
++				if (diff < 0)
++					low = mid + 1;
++				else
++					high = mid - 1;
++				continue;
++			}
++		} else {
++			if (fmid->modtime != f->modtime) {
++				if (fmid->modtime < f->modtime)
++					low = mid + 1;
++				else
++					high = mid - 1;
++				continue;
++			}
++		}
++		/* --detect-moved doesn't allow non-basename matches */
++		if (detect_renamed != 3)
++			ok_match = mid;
++		diff = u_strcmp(fmid->basename, f->basename);
++		if (diff == 0) {
++			good_match = mid;
++			if (fmid->dirname == f->dirname)
++				return -1; /* file is up-to-date */
++			if (!fmid->dirname) {
++				low = mid + 1;
++				continue;
++			}
++			if (!f->dirname) {
++				high = mid - 1;
++				continue;
++			}
++			diff = u_strcmp(fmid->dirname, f->dirname);
++			if (diff == 0)
++				return -1; /* file is up-to-date */
++		}
++		if (diff < 0)
++			low = mid + 1;
++		else
++			high = mid - 1;
++	}
++
++	return good_match >= 0 ? good_match : ok_match;
++}
++
++void look_for_rename(struct file_struct *file, char *fname)
++{
++	struct file_struct *fp;
++	char *partialptr, *fn;
++	STRUCT_STAT st;
++	int ndx;
++
++	if (!partial_dir || (ndx = fattr_find(file, fname)) < 0)
++		return;
++
++	fp = the_fattr_list.files[ndx];
++	fn = f_name(fp, NULL);
++	/* We don't provide an alternate-basis file if there is a basis file. */
++	if (link_stat(fn, &st, 0) == 0)
++		return;
++
++	if (!dry_run) {
++		if ((partialptr = partial_dir_fname(fn)) == NULL
++		 || !handle_partial_dir(partialptr, PDIR_CREATE))
++			return;
++		/* We only use the file if we can hard-link it into our tmp dir. */
++		if (do_link(fname, partialptr) != 0) {
++			if (errno != EEXIST)
++				handle_partial_dir(partialptr, PDIR_DELETE);
++			return;
++		}
++	}
++
++	if (INFO_GTE(COPY, 1))
++		rprintf(FINFO, "found renamed: %s => %s\n", fname, fn);
++}
++
+ /* This function is used to implement per-directory deletion, and is used by
+  * all the --delete-WHEN options.  Note that the fbuf pointer must point to a
+  * MAXPATHLEN buffer with the name of the directory in it (the functions we
+  * call will append names onto the end, but the old dir value will be restored
+- * on exit). */
+-static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
++ * on exit).
++ *
++ * Note: --detect-renamed may use this routine with DEL_NO_DELETIONS set!
++ */
++static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev,
++			  int del_flags)
+ {
+ 	static int already_warned = 0;
+ 	static struct hashtable *dev_tbl;
+ 	struct file_list *dirlist;
+-	char delbuf[MAXPATHLEN];
+-	int dlen, i;
++	char *p, delbuf[MAXPATHLEN];
++	unsigned remainder;
++	int dlen, i, restore_dot = 0;
+ 
+ 	if (!fbuf) {
+ 		change_local_filter_dir(NULL, 0, 0);
+@@ -296,17 +417,22 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
+ 		maybe_send_keepalive(time(NULL), MSK_ALLOW_FLUSH);
+ 
+ 	if (io_error & IOERR_GENERAL && !ignore_errors) {
+-		if (already_warned)
++		if (!already_warned) {
++			rprintf(FINFO,
++			    "IO error encountered -- skipping file deletion\n");
++			already_warned = 1;
++		}
++		if (!detect_renamed)
+ 			return;
+-		rprintf(FINFO,
+-			"IO error encountered -- skipping file deletion\n");
+-		already_warned = 1;
+-		return;
++		del_flags |= DEL_NO_DELETIONS;
+ 	}
+ 
+ 	dlen = strlen(fbuf);
+ 	change_local_filter_dir(fbuf, dlen, F_DEPTH(file));
+ 
++	if (detect_renamed)
++		unexplored_dirs--;
++
+ 	if (one_file_system) {
+ 		if (!dev_tbl)
+ 			dev_tbl = hashtable_create(16, HT_KEY64);
+@@ -322,6 +448,14 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
+ 
+ 	dirlist = get_dirlist(fbuf, dlen, 0);
+ 
++	p = fbuf + dlen;
++	if (dlen == 1 && *fbuf == '.') {
++		restore_dot = 1;
++		p = fbuf;
++	} else if (dlen != 1 || *fbuf != '/')
++		*p++ = '/';
++	remainder = MAXPATHLEN - (p - fbuf);
++
+ 	/* If an item in dirlist is not found in flist, delete it
+ 	 * from the filesystem. */
+ 	for (i = dirlist->used; i--; ) {
+@@ -334,6 +468,10 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
+ 					f_name(fp, NULL));
+ 			continue;
+ 		}
++		if (detect_renamed && S_ISREG(fp->mode)) {
++			strlcpy(p, fp->basename, remainder);
++			look_for_rename(fp, fbuf);
++		}
+ 		/* Here we want to match regardless of file type.  Replacement
+ 		 * of a file with one of another type is handled separately by
+ 		 * a delete_item call with a DEL_MAKE_ROOM flag. */
+@@ -342,14 +480,19 @@ static void delete_in_dir(char *fbuf, struct file_struct *file, dev_t fs_dev)
+ 			if (!(fp->mode & S_IWUSR) && !am_root && fp->flags & FLAG_OWNED_BY_US)
+ 				flags |= DEL_NO_UID_WRITE;
+ 			f_name(fp, delbuf);
+-			if (delete_during == 2) {
+-				if (!remember_delete(fp, delbuf, flags))
++			if (delete_during == 2 && !(del_flags & DEL_NO_DELETIONS)) {
++				if (!remember_delete(fp, delbuf, del_flags | flags))
+ 					break;
+ 			} else
+-				delete_item(delbuf, fp->mode, flags);
+-		}
++				delete_item(delbuf, fp->mode, del_flags | flags);
++		} else if (detect_renamed && S_ISDIR(fp->mode))
++			unexplored_dirs++;
+ 	}
+ 
++	if (restore_dot)
++		fbuf[0] = '.';
++	fbuf[dlen] = '\0';
++
+ 	flist_free(dirlist);
+ }
+ 
+@@ -385,9 +528,9 @@ static void do_delete_pass(void)
+ 		 || !S_ISDIR(st.st_mode))
+ 			continue;
+ 
+-		delete_in_dir(fbuf, file, st.st_dev);
++		delete_in_dir(fbuf, file, st.st_dev, 0);
+ 	}
+-	delete_in_dir(NULL, NULL, dev_zero);
++	delete_in_dir(NULL, NULL, dev_zero, 0);
+ 
+ 	if (INFO_GTE(FLIST, 2) && !am_server)
+ 		rprintf(FINFO, "                    \r");
+@@ -1194,6 +1337,7 @@ static void list_file_entry(struct file_struct *f)
+ 	}
+ }
+ 
++static struct bitbag *delayed_bits = NULL;
+ static int phase = 0;
+ static int dflt_perms;
+ 
+@@ -1531,9 +1675,12 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 		}
+ 		else if (delete_during && f_out != -1 && !phase
+ 		    && !(file->flags & FLAG_MISSING_DIR)) {
+-			if (file->flags & FLAG_CONTENT_DIR)
+-				delete_in_dir(fname, file, real_sx.st.st_dev);
+-			else
++			if (file->flags & FLAG_CONTENT_DIR) {
++				if (detect_renamed && real_ret != 0)
++					unexplored_dirs++;
++				delete_in_dir(fname, file, real_sx.st.st_dev,
++					      delete_during < 0 ? DEL_NO_DELETIONS : 0);
++			} else
+ 				change_local_filter_dir(fname, strlen(fname), F_DEPTH(file));
+ 		}
+ 		prior_dir_file = file;
+@@ -1802,8 +1949,14 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 			goto cleanup;
+ 		}
+ #endif
+-		if (stat_errno == ENOENT)
++		if (stat_errno == ENOENT) {
++			if (detect_renamed && unexplored_dirs > 0
++			 && F_LENGTH(file)) {
++				bitbag_set_bit(delayed_bits, ndx);
++				return;
++			}
+ 			goto notify_others;
++		}
+ 		rsyserr(FERROR_XFER, stat_errno, "recv_generator: failed to stat %s",
+ 			full_fname(fname));
+ 		goto cleanup;
+@@ -1853,6 +2006,26 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 		fnamecmp = partialptr;
+ 		fnamecmp_type = FNAMECMP_PARTIAL_DIR;
+ 		statret = 0;
++		if (detect_renamed > 1
++		 && quick_check_ok(FT_REG, fnamecmp, file, &sx.st)) {
++			/* Adopt the staged alternate-basis file without sending
++			 * the data.  This is the deliberately risky --detect-renamed-lax
++			 * / --detect-moved behavior: the quick check is the only
++			 * verification that the source and staged files match. */
++			finish_transfer(fname, fnamecmp, NULL, NULL, file, 1, 1);
++			do_unlink_at(partialptr);
++			handle_partial_dir(partialptr, PDIR_DELETE);
++			if (itemizing)
++				itemize(fnamecmp, file, ndx, -1, &sx,
++					ITEM_LOCAL_CHANGE, fnamecmp_type, NULL);
++#ifdef SUPPORT_HARD_LINKS
++			if (preserve_hard_links && F_IS_HLINKED(file))
++				finish_hard_link(file, fname, ndx, &sx.st, itemizing, code, -1);
++#endif
++			if (remove_source_files == 1)
++				goto return_with_success;
++			goto cleanup;
++		}
+ 	}
+ 
+ 	if (!do_xfers)
+@@ -2242,6 +2415,7 @@ void check_for_finished_files(int itemizing, enum logcode code, int check_redo)
+ 
+ void generate_files(int f_out, const char *local_name)
+ {
++	struct file_list *delayed_flist = cur_flist;
+ 	int i, ndx, next_loopchk = 0;
+ 	char fbuf[MAXPATHLEN];
+ 	int itemizing;
+@@ -2277,6 +2451,12 @@ void generate_files(int f_out, const char *local_name)
+ 	if (DEBUG_GTE(GENR, 1))
+ 		rprintf(FINFO, "generator starting pid=%d\n", (int)getpid());
+ 
++	if (detect_renamed) {
++		delayed_bits = bitbag_create(cur_flist->used);
++		if (!delete_before && !delete_during)
++			delete_during = -1;
++	}
++
+ 	if (delete_before && !solo_file && cur_flist->used > 0)
+ 		do_delete_pass();
+ 	if (delete_during == 2) {
+@@ -2285,7 +2465,7 @@ void generate_files(int f_out, const char *local_name)
+ 	}
+ 	info_levels[INFO_FLIST] = info_levels[INFO_PROGRESS] = 0;
+ 
+-	if (append_mode > 0 || whole_file < 0)
++	if (append_mode > 0 || detect_renamed || whole_file < 0)
+ 		whole_file = 0;
+ 	if (DEBUG_GTE(FLIST, 1)) {
+ 		rprintf(FINFO, "delta-transmission %s\n",
+@@ -2321,7 +2501,7 @@ void generate_files(int f_out, const char *local_name)
+ 						dirdev = MAKEDEV(DEV_MAJOR(devp), DEV_MINOR(devp));
+ 					} else
+ 						dirdev = MAKEDEV(0, 0);
+-					delete_in_dir(fbuf, fp, dirdev);
++					delete_in_dir(fbuf, fp, dirdev, 0);
+ 				} else
+ 					change_local_filter_dir(fbuf, strlen(fbuf), F_DEPTH(fp));
+ 			}
+@@ -2368,7 +2548,41 @@ void generate_files(int f_out, const char *local_name)
+ 	} while ((cur_flist = cur_flist->next) != NULL);
+ 
+ 	if (delete_during)
+-		delete_in_dir(NULL, NULL, dev_zero);
++		delete_in_dir(NULL, NULL, dev_zero, 0);
++	if (detect_renamed) {
++		if (delete_during < 0)
++			delete_during = 0;
++		detect_renamed = 0;
++
++		/* Some new files had to wait until the whole destination was
++		 * scanned for rename candidates.  Turn their delayed bits back
++		 * into the original file-list index (which may not be the same
++		 * as the sorted array index when --iconv is in use). */
++		for (i = -1; (i = bitbag_next_bit(delayed_bits, i)) >= 0; ) {
++			struct file_struct *file = NULL;
++			int j, file_ndx;
++
++			if (unsort_ndx) {
++				for (j = delayed_flist->low; j <= delayed_flist->high; j++) {
++					struct file_struct *fp = delayed_flist->sorted[j];
++					if (F_NDX(fp) == i) {
++						file = fp;
++						break;
++					}
++				}
++			} else if (i >= 0 && i < delayed_flist->used)
++				file = delayed_flist->files[i];
++			if (!file)
++				continue;
++			file_ndx = unsort_ndx ? F_NDX(file) : i;
++			if (local_name)
++				strlcpy(fbuf, local_name, sizeof fbuf);
++			else
++				f_name(file, fbuf);
++			recv_generator(fbuf, file, file_ndx, itemizing, code, f_out);
++		}
++		delayed_bits = NULL; /* one-shot; the allocation lives until exit */
++	}
+ 	phase++;
+ 	if (DEBUG_GTE(GENR, 1))
+ 		rprintf(FINFO, "generate_files phase=%d\n", phase);
+diff --git a/options.c b/options.c
+index bebb501..f0da218 100644
+--- a/options.c
++++ b/options.c
+@@ -92,6 +92,7 @@ int am_sender = 0;
+ int am_starting_up = 1;
+ int relative_paths = -1;
+ int implied_dirs = 1;
++int detect_renamed = 0;
+ int missing_args = 0; /* 0 = FERROR_XFER, 1 = ignore, 2 = delete */
+ int numeric_ids = 0;
+ int msgs2stderr = 2; /* Default: send errors to stderr for local & remote-shell transfers */
+@@ -752,6 +753,9 @@ static struct poptOption long_options[] = {
+   {"compare-dest",     0,  POPT_ARG_STRING, 0, OPT_COMPARE_DEST, 0, 0 },
+   {"copy-dest",        0,  POPT_ARG_STRING, 0, OPT_COPY_DEST, 0, 0 },
+   {"link-dest",        0,  POPT_ARG_STRING, 0, OPT_LINK_DEST, 0, 0 },
++  {"detect-renamed",   0,  POPT_ARG_VAL,    &detect_renamed, 1, 0, 0 },
++  {"detect-renamed-lax",0, POPT_ARG_VAL,    &detect_renamed, 2, 0, 0 },
++  {"detect-moved",     0,  POPT_ARG_VAL,    &detect_renamed, 3, 0, 0 },
+   {"fuzzy",           'y', POPT_ARG_NONE,   0, 'y', 0, 0 },
+   {"no-fuzzy",         0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
+   {"no-y",             0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
+@@ -2413,7 +2417,7 @@ int parse_arguments(int *argc_p, const char ***argv_p)
+ 		inplace = 1;
+ 	}
+ 
+-	if (delay_updates && !partial_dir)
++	if ((delay_updates || detect_renamed) && !partial_dir)
+ 		partial_dir = tmp_partialdir;
+ 
+ 	if (inplace) {
+@@ -2422,6 +2426,9 @@ int parse_arguments(int *argc_p, const char ***argv_p)
+ 			snprintf(err_buf, sizeof err_buf,
+ 				 "--%s cannot be used with --%s\n",
+ 				 append_mode ? "append" : "inplace",
++				 detect_renamed == 1 ? "detect-renamed" :
++				 detect_renamed == 2 ? "detect-renamed-lax" :
++				 detect_renamed == 3 ? "detect-moved" :
+ 				 delay_updates ? "delay-updates" : "partial-dir");
+ 			goto cleanup;
+ 		}
+@@ -2848,6 +2855,14 @@ void server_options(char **args, int *argc_p)
+ 			args[ac++] = "--super";
+ 		if (size_only)
+ 			args[ac++] = "--size-only";
++		if (detect_renamed) {
++			if (detect_renamed == 1)
++				args[ac++] = "--detect-renamed";
++			else if (detect_renamed == 2)
++				args[ac++] = "--detect-renamed-lax";
++			else
++				args[ac++] = "--detect-moved";
++		}
+ 		if (do_stats)
+ 			args[ac++] = "--stats";
+ 	} else {
+diff --git a/rsync.1.md b/rsync.1.md
+index 7e40e36..9433c0b 100644
+--- a/rsync.1.md
++++ b/rsync.1.md
+@@ -507,6 +507,9 @@ has its own detailed description later in this manpage.
+ --modify-window=NUM, -@  set the accuracy for mod-time comparisons
+ --temp-dir=DIR, -T       create temporary files in directory DIR
+ --fuzzy, -y              find similar file for basis if no dest file
++--detect-renamed         try to find renamed files to speed the xfer
++--detect-renamed-lax     ...& assume identical to src files (risky!)
++--detect-moved           ... only if basenames match (less risky)
+ --compare-dest=DIR       also compare destination files relative to DIR
+ --copy-dest=DIR          ... and include copies of unchanged files
+ --link-dest=DIR          hardlink to files in DIR when unchanged
+@@ -2635,6 +2638,36 @@ expand it.
+     potential fuzzy-match files, so either use [`--delete-after`](#opt) or
+     specify some filename exclusions if you need to prevent this.
+ 
++0.  `--detect-renamed`
++
++    With this option, for each new source file (call it `src/S`), rsync looks
++    for a file `dest/D` anywhere in the destination that passes the quick check
++    with `src/S`.  If such a `dest/D` is found, rsync uses it as an alternate
++    basis for transferring `S`.  The idea is that if `src/S` was renamed from
++    `src/D` (as opposed to `src/S` passing the quick check with `dest/D` by
++    coincidence), the delta-transfer algorithm will find that all the data
++    matches between `src/S` and `dest/D`, and the transfer will be really fast.
++
++    By default, alternate-basis files are hard-linked into a directory named
++    ".~tmp~" in each file's destination directory, but if you've specified the
++    [`--partial-dir`](#opt) option, that directory will be used instead.  These
++    potential alternate-basis files will be removed as the transfer progresses.
++    This option conflicts with [`--inplace`](#opt) and [`--append`](#opt).
++
++0.  `--detect-renamed-lax`
++
++    This version of [`--detect-renamed`](#opt) makes rsync hard-link `dest/D`
++    to `dest/S` without verifying that `src/S` and `dest/S` have the same data.
++    This poses a significant risk of corrupting the destination by representing
++    a new source file by an unrelated destination file that coincidentally
++    passes the quick check with the source file.  Use this option only if you
++    accept the risk and disk I/O is a bottleneck.
++
++0.  `--detect-moved`
++
++    A less risky variant of [`--detect-renamed-lax`](#opt) that only uses a
++    destination file that has the same basename as the new source file.
++
+ 0.  `--compare-dest=DIR`
+ 
+     This option instructs rsync to use _DIR_ on the destination machine as an
+diff --git a/rsync.h b/rsync.h
+index cdc2d2c..616400a 100644
+--- a/rsync.h
++++ b/rsync.h
+@@ -310,7 +310,7 @@ enum filetype {
+ #define NDX_DEL_STATS -3
+ #define NDX_FLIST_OFFSET -101
+ 
+-/* For calling delete_item() and delete_dir_contents(). */
++/* For calling delete_item(), delete_dir_contents(), and delete_in_dir(). */
+ #define DEL_NO_UID_WRITE 	(1<<0) /* file/dir has our uid w/o write perm */
+ #define DEL_RECURSE		(1<<1) /* if dir, delete all contents */
+ #define DEL_DIR_IS_EMPTY	(1<<2) /* internal delete_FUNCTIONS use only */
+@@ -320,6 +320,7 @@ enum filetype {
+ #define DEL_FOR_DEVICE		(1<<6) /* making room for a replacement device */
+ #define DEL_FOR_SPECIAL 	(1<<7) /* making room for a replacement special */
+ #define DEL_FOR_BACKUP	 	(1<<8) /* the delete is for a backup operation */
++#define DEL_NO_DELETIONS	(1<<9) /* just check for renames w/o deleting */
+ 
+ #define DEL_MAKE_ROOM (DEL_FOR_FILE|DEL_FOR_DIR|DEL_FOR_SYMLINK|DEL_FOR_DEVICE|DEL_FOR_SPECIAL)
+ 
+diff --git a/syscall.c b/syscall.c
+index 1c3d1c9..cecf41e 100644
+--- a/syscall.c
++++ b/syscall.c
+@@ -1007,6 +1007,29 @@ void trim_trailing_slashes(char *name)
+ 	}
+ }
+ 
++/* Create a directory and any missing parent directories.  Used for the
++ * --detect-renamed partial-dir staging area, which may be a relative path
++ * with more than one component.  The mode is applied to every directory
++ * we create, and the symlink-safe do_mkdir_at() variant is used so this is
++ * safe on the receiving side. */
++int do_mkdir_path(char *fname, mode_t mode)
++{
++	char fnametmp[MAXPATHLEN], *slash;
++	STRUCT_STAT st;
++
++	if (!fname || !*fname)
++		return -1;
++	strlcpy(fnametmp, fname, sizeof fnametmp);
++	slash = strrchr(fnametmp, '/');
++	if (slash && slash != fnametmp) {
++		*slash = '\0';
++		if ((do_stat(fnametmp, &st) < 0 || !S_ISDIR(st.st_mode))
++		 && do_mkdir_path(fnametmp, mode) < 0)
++			return -1;
++	}
++	return do_mkdir_at(fname, mode);
++}
++
+ int do_mkdir(char *path, mode_t mode)
+ {
+ 	if (dry_run) return 0;
+diff --git a/testsuite/detect-renamed-lax.test b/testsuite/detect-renamed-lax.test
+new file mode 100755
+index 0000000..b62c719
+--- /dev/null
++++ b/testsuite/detect-renamed-lax.test
+@@ -0,0 +1,60 @@
++#!/bin/sh
++
++# Test --detect-renamed-lax and --detect-moved. These experimental options
++# adopt a quick-check match without verifying its contents; --detect-moved
++# additionally requires matching basenames.
++
++. "$suitedir/rsync.fns"
++
++setup()
++{
++    rm -rf "$fromdir" "$todir"
++    mkdir "$fromdir" "$todir" "$todir/sub"
++    dd if=/dev/urandom of="$fromdir/new.dat" bs=1024 count=200 2>/dev/null
++    dd if=/dev/zero of="$todir/old.dat" bs=1024 count=200 2>/dev/null
++    touch -r "$fromdir/new.dat" "$todir/old.dat"
++}
++
++run_it()
++{
++    $RSYNC -a --no-whole-file "$@" --stats -vv "$fromdir/" "$todir/" > "$scratchdir/out" 2>&1
++}
++
++# 1. Lax mode adopts a same-size/same-mtime file with a different basename.
++setup
++run_it --detect-renamed-lax || test_fail "lax transfer failed: $(cat "$scratchdir/out")"
++grep -F 'found renamed: old.dat => new.dat' "$scratchdir/out" >/dev/null \
++    || test_fail "lax mode did not report a rename: $(cat "$scratchdir/out")"
++grep -E 'Literal data: 0 bytes' "$scratchdir/out" >/dev/null \
++    || test_fail "lax mode did not adopt the basis"
++cmp -s "$fromdir/new.dat" "$todir/new.dat" \
++    && test_fail "lax mode did not adopt the staged contents"
++
++# 2. --detect-moved refuses the same match (basenames differ).
++setup
++run_it --detect-moved || test_fail "detect-moved transfer failed: $(cat "$scratchdir/out")"
++grep -F 'found renamed' "$scratchdir/out" >/dev/null \
++    && test_fail "detect-moved accepted a non-basename match: $(cat "$scratchdir/out")"
++cmp -s "$fromdir/new.dat" "$todir/new.dat" || test_fail "source content was not transferred"
++
++# 3. --detect-moved adopts a same-basename match from another directory.
++setup
++mv "$todir/old.dat" "$todir/sub/new.dat"
++run_it --detect-moved || test_fail "detect-moved transfer failed: $(cat "$scratchdir/out")"
++grep -F 'found renamed: sub/new.dat => new.dat' "$scratchdir/out" >/dev/null \
++    || test_fail "detect-moved missed the match: $(cat "$scratchdir/out")"
++grep -E 'Literal data: 0 bytes' "$scratchdir/out" >/dev/null \
++    || test_fail "detect-moved did not adopt the basis"
++cmp -s "$fromdir/new.dat" "$todir/new.dat" \
++    && test_fail "detect-moved did not adopt the staged contents"
++
++# 4. Both lax options conflict with --inplace.
++setup
++for opt in --detect-renamed-lax --detect-moved; do
++    $RSYNC -a "$opt" --inplace "$fromdir/" "$todir/" > "$scratchdir/out" 2>&1 && \
++        test_fail "$opt --inplace should be rejected"
++    grep -F -- "$opt" "$scratchdir/out" >/dev/null \
++        || test_fail "conflict error should name $opt: $(cat "$scratchdir/out")"
++done
++
++exit 0
+diff --git a/testsuite/detect-renamed.test b/testsuite/detect-renamed.test
+new file mode 100755
+index 0000000..cd65590
+--- /dev/null
++++ b/testsuite/detect-renamed.test
+@@ -0,0 +1,76 @@
++#!/bin/sh
++
++# Test --detect-renamed: a renamed file is used as a delta basis, but the
++# rename scan must never delete anything by itself.
++
++. "$suitedir/rsync.fns"
++
++setup()
++{
++    rm -rf "$fromdir" "$todir"
++    mkdir "$fromdir" "$todir"
++    dd if=/dev/urandom of="$fromdir/big.dat" bs=1024 count=200 2>/dev/null
++    cp -p "$fromdir/big.dat" "$todir/moved-away.dat"
++}
++
++run_it()
++{
++    $RSYNC -a --no-whole-file "$@" --stats -vv "$fromdir/" "$todir/" > "$scratchdir/out" 2>&1
++}
++
++# 1. Safe mode: rename reported, no literal data, correct content, no leftover
++#    staging dir, and the old copy is retained without --delete.
++setup
++run_it --detect-renamed || test_fail "detect-renamed transfer failed: $(cat "$scratchdir/out")"
++grep -F 'found renamed: moved-away.dat => big.dat' "$scratchdir/out" >/dev/null \
++    || test_fail "rename not reported: $(cat "$scratchdir/out")"
++grep -E 'Literal data: 0 bytes' "$scratchdir/out" >/dev/null \
++    || test_fail "alternate basis not used: $(cat "$scratchdir/out")"
++cmp -s "$fromdir/big.dat" "$todir/big.dat" || test_fail "renamed file content differs"
++test -f "$todir/moved-away.dat" || test_fail "old copy was deleted without --delete"
++test -e "$todir/.~tmp~" && test_fail "leftover .~tmp~ staging dir"
++
++# 2. An unrelated file is neither deleted nor touched by the rename scan.
++setup
++echo 'not part of the transfer' > "$todir/unrelated.txt"
++touch -r "$fromdir/big.dat" "$todir/unrelated.txt"
++run_it --detect-renamed || test_fail "transfer failed: $(cat "$scratchdir/out")"
++test -f "$todir/unrelated.txt" || test_fail "rename scan deleted an unrelated file"
++
++# 3. With --delete the usual deletion semantics still apply.
++setup
++echo 'delete me' > "$todir/unrelated.txt"
++run_it --detect-renamed --delete || test_fail "transfer with --delete failed: $(cat "$scratchdir/out")"
++grep -F 'found renamed: moved-away.dat => big.dat' "$scratchdir/out" >/dev/null \
++    || test_fail "rename not reported with --delete: $(cat "$scratchdir/out")"
++grep -E 'Literal data: 0 bytes' "$scratchdir/out" >/dev/null \
++    || test_fail "alternate basis not used with --delete"
++cmp -s "$fromdir/big.dat" "$todir/big.dat" || test_fail "content differs with --delete"
++test ! -e "$todir/moved-away.dat" || test_fail "old copy should have been deleted"
++test ! -e "$todir/unrelated.txt" || test_fail "extraneous file should have been deleted"
++test -e "$todir/.~tmp~" && test_fail "leftover .~tmp~ staging dir with --delete"
++
++# 4. --checksum uses checksums instead of mtimes for the match.
++setup
++run_it --detect-renamed --checksum || test_fail "checksum transfer failed: $(cat "$scratchdir/out")"
++grep -F 'found renamed: moved-away.dat => big.dat' "$scratchdir/out" >/dev/null \
++    || test_fail "rename not reported with --checksum: $(cat "$scratchdir/out")"
++grep -E 'Literal data: 0 bytes' "$scratchdir/out" >/dev/null \
++    || test_fail "alternate basis not used with --checksum"
++cmp -s "$fromdir/big.dat" "$todir/big.dat" || test_fail "content differs with --checksum"
++
++# 5. The option conflicts with --inplace.
++setup
++$RSYNC -a --detect-renamed --inplace "$fromdir/" "$todir/" > "$scratchdir/out" 2>&1 && \
++    test_fail "--detect-renamed --inplace should be rejected"
++grep -F -- '--detect-renamed' "$scratchdir/out" >/dev/null \
++    || test_fail "conflict error should name --detect-renamed: $(cat "$scratchdir/out")"
++
++# 6. Without the option, a full transfer happens and no rename is reported.
++setup
++run_it > /dev/null 2>&1 || test_fail "plain transfer failed"
++grep -F 'found renamed' "$scratchdir/out" >/dev/null \
++    && test_fail "rename reported without --detect-renamed"
++cmp -s "$fromdir/big.dat" "$todir/big.dat" || test_fail "plain transfer content differs"
++
++exit 0
+diff --git a/util1.c b/util1.c
+index 7a1f24b..ee70e07 100644
+--- a/util1.c
++++ b/util1.c
+@@ -1265,6 +1265,33 @@ char *normalize_path(char *path, BOOL force_newbuf, unsigned int *len_ptr)
+ 	return path;
+ }
+ 
++/* We need to supply our own strcmp function for file list comparisons
++ * to ensure that signed/unsigned usage is consistent between machines. */
++int u_strcmp(const char *p1, const char *p2)
++{
++	for ( ; *p1; p1++, p2++) {
++		if (*p1 != *p2)
++			break;
++	}
++
++	return (int)*(uchar*)p1 - (int)*(uchar*)p2;
++}
++
++/* A memcmp function that compares unsigned-byte values. */
++int u_memcmp(const void *p1, const void *p2, size_t len)
++{
++	const uchar *u1 = p1;
++	const uchar *u2 = p2;
++
++	while (len--) {
++		if (*u1 != *u2)
++			return (int)*u1 - (int)*u2;
++		u1++, u2++;
++	}
++
++	return 0;
++}
++
+ /**
+  * Return a quoted string with the full pathname of the indicated filename.
+  * The string " (in MODNAME)" may also be appended.  The returned pointer
+@@ -1358,7 +1385,7 @@ int handle_partial_dir(const char *fname, int create)
+ 			}
+ 			statret = -1;
+ 		}
+-		if (statret < 0 && do_mkdir_at(dir, 0700) < 0) {
++		if (statret < 0 && do_mkdir_path(dir, 0700) < 0) {
+ 			*fn = '/';
+ 			return 0;
+ 		}
+--- a/rsync.1
++++ b/rsync.1
+@@ -606,6 +606,9 @@
+ --modify-window=NUM, -@  set the accuracy for mod-time comparisons
+ --temp-dir=DIR, -T       create temporary files in directory DIR
+ --fuzzy, -y              find similar file for basis if no dest file
++--detect-renamed         try to find renamed files to speed the xfer
++--detect-renamed-lax     ...& assume identical to src files (risky!)
++--detect-moved           ... only if basenames match (less risky)
+ --compare-dest=DIR       also compare destination files relative to DIR
+ --copy-dest=DIR          ... and include copies of unchanged files
+ --link-dest=DIR          hardlink to files in DIR when unchanged
+@@ -2703,6 +2706,30 @@
+ Note that the use of the \fB\-\-delete\fP option might get rid of any
+ potential fuzzy-match files, so either use \fB\-\-delete-after\fP or
+ specify some filename exclusions if you need to prevent this.
++.IP "\fB\-\-detect-renamed\fP"
++With this option, for each new source file (call it \fBsrc/S\fP), rsync looks
++for a file \fBdest/D\fP anywhere in the destination that passes the quick check
++with \fBsrc/S\fP.  If such a \fBdest/D\fP is found, rsync uses it as an alternate
++basis for transferring \fBS\fP.  The idea is that if \fBsrc/S\fP was renamed from
++\fBsrc/D\fP (as opposed to \fBsrc/S\fP passing the quick check with \fBdest/D\fP by
++coincidence), the delta-transfer algorithm will find that all the data
++matches between \fBsrc/S\fP and \fBdest/D\fP, and the transfer will be really fast.
++.IP
++By default, alternate-basis files are hard-linked into a directory named
++".~tmp~" in each file's destination directory, but if you've specified the
++\fB\-\-partial-dir\fP option, that directory will be used instead.  These
++potential alternate-basis files will be removed as the transfer progresses.
++This option conflicts with \fB\-\-inplace\fP and \fB\-\-append\fP.
++.IP "\fB\-\-detect-renamed-lax\fP"
++This version of \fB\-\-detect-renamed\fP makes rsync hard-link \fBdest/D\fP
++to \fBdest/S\fP without verifying that \fBsrc/S\fP and \fBdest/S\fP have the same data.
++This poses a significant risk of corrupting the destination by representing
++a new source file by an unrelated destination file that coincidentally
++passes the quick check with the source file.  Use this option only if you
++accept the risk and disk I/O is a bottleneck.
++.IP "\fB\-\-detect-moved\fP"
++A less risky variant of \fB\-\-detect-renamed-lax\fP that only uses a
++destination file that has the same basename as the new source file.
+ .IP "\fB\-\-compare-dest=DIR\fP"
+ This option instructs rsync to use \fIDIR\fP on the destination machine as an
+ additional hierarchy to compare destination files against doing transfers

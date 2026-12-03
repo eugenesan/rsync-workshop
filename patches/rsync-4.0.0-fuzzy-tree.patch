@@ -1,0 +1,3075 @@
+From 2fbc078c3bb9be03276fb49b750d8a0624f82a6d Mon Sep 17 00:00:00 2001
+From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
+Date: Wed, 2 Dec 2026 13:26:05 -0700
+Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
+ tree
+
+--fuzzy only looks for a basis in the new file's own directory.  When a
+directory is renamed, or files are moved or renamed, rsync sends them
+again in full.  --fuzzy-tree looks for a basis anywhere in the
+destination tree, and covers what --fuzzy does.
+
+Candidates
+ - The receiving side builds a match map once, after the file list is
+   complete and before the generator and receiver fork, so both use the
+   same map and no path supplied by the peer is trusted as a basis.  The
+   destination is only walked when a regular file is missing.  The walk
+   does not follow symlinks and honors daemon exclude rules and
+   --one-file-system.
+ - Candidates are extraneous files, and files of the transfer that are
+   already up to date (quick check; with -c also the checksum, verified
+   lazily), so a file copied on the sender is built from the original.
+
+Tiers, strongest first (each tier's assignments are final)
+ - exact: the checksum with -c, otherwise size and mtime down to equal
+   non-zero nanoseconds, paired only when unambiguous.  Files stamped with
+   one time, or with whole-second mtimes, are left to the delta tiers.
+ - basename: the same name ignoring case, size within 4x, the longest
+   common trailing path wins.
+ - same-dir: the file's own directory, as --fuzzy: a similar name with the
+   same extension, then another extension, then the same size and mtime
+   second; size within 4x.
+ - directory (files of 8 KiB or more): the directory that already-matched
+   siblings came from: a similar name with the same extension, or the same
+   size and mtime second; size within 2x.
+ - similar (8 KiB or more): anywhere, a similar name with the same
+   extension, size within 2x, nearer paths first.
+ - size (32 MiB or more): anywhere, the same extension and size within 1%.
+ Names are similar when their longest common substring (without extension,
+ ignoring case) covers 60% of the shorter one and at least 3 characters.
+ Delta-tier proposals are assigned globally, best first, one file per
+ candidate.  Every tier is a sorted-index lookup or a bounded scan.  The
+ limits are compile-time constants at the top of fuzzytree.c.
+
+Results
+ - An exact match is created by the generator without sending data: a
+   hard link when the candidate is extraneous, a --delete option is given,
+   its attributes already match and --inplace is not used (a rename, in
+   effect); otherwise a copy.  A daemon only does this when -c confirms
+   the content.
+ - Any other match is a read-only delta basis.  The new file is written to
+   a temporary file as usual; old files, other hard links to them and
+   their backups are never modified.
+ - Where the filesystem supports reflinks (FICLONE), copies share the data
+   and every delta update (including a new --inplace file) starts from a
+   clone of its basis, so only changed blocks are written.  A local copy,
+   which implies --whole-file, uses delta updates per file where a probe
+   shows that the destination can clone (explicit -W and --no-whole-file
+   are obeyed).
+ - Where it cannot clone, a delta basis with the same size and mtime second
+   that could be linked if it were identical is verified instead, also on
+   a local copy: the receiver writes nothing while every block matches at
+   its own offset, and if the whole file and its checksum match it
+   hard-links the basis (re-checked) in place of the new file.  Otherwise
+   it writes the verified prefix and continues as usual.
+ - A basis that --delete-before or --delete-during would remove (or a
+   directory holding one) is deleted at the end of the transfer instead.
+ - "Number of 4 KiB logical blocks touched" in --stats includes the
+   generator's local copies (counted in memory shared with the receiver;
+   configure now checks for mmap()).
+
+Incremental recursion is disabled with this option.  It cannot be used
+with --append, --read-batch or --write-batch.  The protocol is unchanged;
+a remote receiver needs the option.  The man page describes what each
+class of filesystem gains (ext4 and NFS on it: moved files are reused;
+Btrfs, XFS with reflinks, ZFS block cloning and NFS 4.2 on them: only
+changed data is written).
+
+This replaces an earlier port of the rsync-patches detect-renamed work by
+Matt McCutchen, which staged hard links in the partial-dir and patched them
+in place.  That could modify other links to the old file and its backups,
+corrupted memory with --checksum, and changed modes without --delete.
+---
+ Makefile.in                            |    2 +-
+ NEWS.md                                |    6 +
+ compat.c                               |    3 +-
+ configure.ac                           |    5 +-
+ delete.c                               |    6 +
+ fuzzytree.c                            | 1538 ++++++++++++++++++++++++
+ generator.c                            |  128 +-
+ main.c                                 |   13 +-
+ options.c                              |   19 +
+ receiver.c                             |  200 ++-
+ rsync.1.md                             |   95 ++
+ rsync.h                                |    4 +
+ syscall.c                              |   20 +
+ t_stub.c                               |    9 +
+ testsuite/tests/transfer/fuzzy-tree.py |  437 +++++++
+ util1.c                                |   13 +
+ 16 files changed, 2484 insertions(+), 14 deletions(-)
+ create mode 100644 fuzzytree.c
+ create mode 100644 testsuite/tests/transfer/fuzzy-tree.py
+
+diff --git a/Makefile.in b/Makefile.in
+index 46363d1e..785f8c9f 100644
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -48,7 +48,7 @@ OBJS1_NO_MAIN=flist.o rsync.o generator.o receiver.o cleanup.o sender.o exclude.
+ 	util1.o util2.o checksum.o match.o syscall.o log.o backup.o delete.o
+ OBJS1=$(OBJS1_NO_MAIN) main.o
+ OBJS2=options.o io.o compat.o hlink.o token.o uidlist.o socket.o hashtable.o \
+-	usage.o fileio.o batch.o clientname.o chmod.o acls.o xattrs.o
++	usage.o fileio.o batch.o clientname.o chmod.o acls.o xattrs.o fuzzytree.o
+ OBJS3=progress.o pipe.o niceness.o @MD5_ASM@ @ROLL_SIMD@ @ROLL_ASM@
+ DAEMON_OBJ = params.o loadparm.o clientserver.o access.o connection.o authenticate.o
+ popt_OBJS= popt/popt.o  popt/poptconfig.o \
+diff --git a/NEWS.md b/NEWS.md
+index 2590b8df..0077ad57 100644
+--- a/NEWS.md
++++ b/NEWS.md
+@@ -45,6 +45,12 @@
+   SHA-256 support. Default negotiation is unchanged.
+ - Add `--skip-dir-with` to omit source directories marked by a regular file
+   in recursive local copies without deletion.
++- Add `--fuzzy-tree` to look anywhere in the destination tree for a basis for
++  a missing file, so renamed, moved and copied files and directories are not
++  sent again. Identical files are hard-linked (with `--delete`) or copied
++  locally; others are used as read-only delta bases, and old files are never
++  modified. With reflinks only changed blocks are written; without them, a
++  basis with the same size and modification second is verified and linked.
+ 
+ ## Bug fixes
+ 
+diff --git a/compat.c b/compat.c
+index 5aebf29c..561d5e7b 100644
+--- a/compat.c
++++ b/compat.c
+@@ -43,6 +43,7 @@ extern int delay_symlinks;
+ extern int checksum_seed;
+ extern int basis_dir_cnt;
+ extern int prune_empty_dirs;
++extern int fuzzy_tree;
+ extern int protocol_version;
+ extern int protect_args;
+ extern int preserve_uid;
+@@ -177,7 +178,7 @@ void set_allow_inc_recurse(void)
+ 		allow_inc_recurse = 0;
+ 	else if (!am_sender
+ 	 && (delete_before || delete_after
+-	  || delay_updates || delay_symlinks || prune_empty_dirs))
++	  || delay_updates || delay_symlinks || prune_empty_dirs || fuzzy_tree))
+ 		allow_inc_recurse = 0;
+ 	else if (am_server && strchr(client_info, 'i') == NULL)
+ 		allow_inc_recurse = 0;
+diff --git a/configure.ac b/configure.ac
+index 07ddc54f..2d8821a0 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -13,7 +13,8 @@ AC_CHECK_HEADERS(poll.h sys/fcntl.h sys/select.h fcntl.h sys/time.h sys/unistd.h
+     sys/acl.h acl/libacl.h attr/xattr.h sys/xattr.h sys/extattr.h dl.h \
+     popt.h popt/popt.h linux/falloc.h netinet/in_systm.h netgroup.h \
+     zlib.h xxhash.h openssl/md4.h openssl/md5.h zstd.h lz4.h sys/file.h \
+-    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h)
++    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h \
++    sys/mman.h)
+ AC_CHECK_HEADERS([netinet/ip.h], [], [], [[#include <netinet/in.h>]])
+ AC_HEADER_MAJOR_FIXED
+ 
+@@ -1064,7 +1065,7 @@ dnl AC_FUNC_MEMCMP
+ 
+ AC_FUNC_UTIME_NULL
+ AC_FUNC_ALLOCA
+-AC_CHECK_FUNCS(waitpid wait4 getcwd chown chmod lchmod mknod mkfifo fdopendir \
++AC_CHECK_FUNCS(waitpid mmap wait4 getcwd chown chmod lchmod mknod mkfifo fdopendir \
+     getrlimit setrlimit \
+     fchmod fstat ftruncate strchr readlink link utime utimes lutimes strftime \
+     chflags getattrlist mktime innetgr linkat mknodat mkfifoat \
+diff --git a/delete.c b/delete.c
+index 024b5fd6..a0d3dda6 100644
+--- a/delete.c
++++ b/delete.c
+@@ -26,6 +26,7 @@ extern int am_root;
+ extern int dry_run;
+ extern int make_backups;
+ extern int max_delete;
++extern int fuzzy_tree;
+ extern char *backup_dir;
+ extern char *backup_suffix;
+ extern int backup_suffix_len;
+@@ -254,6 +255,11 @@ static enum delret delete_item_with_stat(char *fbuf, uint16 mode, uint16 flags,
+ 			fbuf, (int)mode, (int)flags);
+ 	}
+ 
++	/* A --fuzzy-tree basis (or a directory holding one) is deleted at the
++	 * end of the transfer, once it is no longer needed. */
++	if (fuzzy_tree && fuzzy_tree_defer_delete(fbuf, mode, flags))
++		return DR_SUCCESS;
++
+ 	if (flags & DEL_NO_UID_WRITE)
+ 		restore_mode = del_chmod(fbuf, mode | S_IWUSR) == 0 && backup_stat;
+ 
+diff --git a/fuzzytree.c b/fuzzytree.c
+new file mode 100644
+index 00000000..f1575797
+--- /dev/null
++++ b/fuzzytree.c
+@@ -0,0 +1,1538 @@
++/*
++ * Support for --fuzzy-tree: alternate basis files from anywhere in the
++ * destination tree.
++ *
++ * Copyright (C) 2026 Eugene San (eugenesan)
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, visit the http://fsf.org website.
++ */
++
++/*
++ * Design summary
++ *
++ * The receiving side builds a match map once, after the complete file list
++ * has arrived and before the generator and receiver processes are forked,
++ * so both processes inherit the same map and no peer-supplied path is ever
++ * trusted for a basis.
++ *
++ *  1. Every regular source file that is missing on the receiver is noted.
++ *     If there are none, nothing else is done (no tree walk).
++ *  2. The destination tree is walked once without following symlinks,
++ *     honoring daemon "exclude" rules and --one-file-system.  Candidates
++ *     are extraneous regular files (not part of the transfer), and files of
++ *     the transfer that are already up to date, which this run will not
++ *     rewrite.
++ *  3. Candidates are matched to missing files in tiers, strongest first:
++ *       exact       same checksum with -c, else same size and mtime down to
++ *                   equal non-zero nanoseconds, paired unambiguously
++ *       basename    same name (ignoring case), best common trailing path
++ *       same-dir    similar name, same extension, in the file's own
++ *                   directory (what --fuzzy does)
++ *       directory   a sibling of an already-matched file came from
++ *                   directory D, so look in D for a similar name with the
++ *                   same extension, or failing that the same size and
++ *                   mtime second (as same-dir also does)
++ *       similar     same extension, similar size, similar name, anywhere
++ *       size        same extension, nearly the same size (large files)
++ *     Exact matches may be shared.  Any other candidate is claimed by at
++ *     most one missing file, best-ranked proposals first.
++ *
++ * An exact match is hard-linked (an extraneous file, with a --delete option,
++ * when the attributes already agree and --inplace is not in use) or copied
++ * (reflinked where the filesystem supports it) by the generator, without
++ * any data transfer.  Any other match becomes a read-only delta basis; old
++ * files are never modified.  A delta basis that turns out to hold exactly
++ * the new data is hard-linked by the receiver when an exact match would
++ * have been (see fuzzy_tree_verify_link()), so nothing is written.  Extraneous candidates in use stay in place
++ * until the transfer is over: their deletion (or that of a directory
++ * holding them) is deferred to the end of the run.
++ */
++
++#include "rsync.h"
++#include "ifuncs.h"
++
++#ifdef HAVE_SYS_MMAN_H
++#include <sys/mman.h>
++#endif
++
++extern int am_daemon;
++extern int dry_run;
++extern int always_checksum;
++extern int size_only;
++extern int ignore_times;
++extern int inplace;
++extern int one_file_system;
++extern int whole_file;
++extern int whole_file_implied;
++extern int sparse_files;
++extern int ignore_non_existing;
++extern int flist_csum_len;
++extern int fuzzy_tree;
++extern int delete_mode;
++extern int delay_updates;
++extern struct file_list *first_flist;
++extern filter_rule_list daemon_filter_list;
++
++/* Tuning.  Each value is a trade-off between finding a basis and the cost of
++ * looking for one (or of trying a poor one); see the --fuzzy-tree section of
++ * the project readme for the reasoning. */
++
++/* Minimum size of a missing file for the directory and similar tiers, which
++ * compare names across directories.  Below it, a file still gets a basis by
++ * the same name anywhere, or by a similar name in its own directory. */
++#define FT_MIN_NAME_SIZE ((OFF_T)8 * 1024)
++/* Minimum size for the size tier, which ignores names: among many files of
++ * one type (photos), a size-only match below this is mostly a coincidence. */
++#define FT_MIN_SIZE_TIER ((OFF_T)32 * 1024 * 1024)
++/* A candidate's size must be within this factor of the new file's size in
++ * the basename and same-directory tiers (a strong hint, even if the file
++ * grew a lot)... */
++#define FT_NEAR_SIZE_FACTOR 4
++/* ...and within this factor in the directory and similar tiers. */
++#define FT_SIZE_FACTOR 2
++/* Size tier: sizes must be within this many parts per thousand (1%). */
++#define FT_SIZE_TIER_PERMILLE 10
++/* Name similarity: the longest common substring of the two names (without
++ * extensions, ignoring case) must cover this percentage of the shorter
++ * name, and be at least FT_MIN_COMMON characters long.  This accepts added
++ * or removed prefixes and suffixes ("unreported" -> "Reported-20261201"),
++ * and rejects names that only share a few characters ("IMG00001" ->
++ * "IMG01234"). */
++#define FT_NAME_COVERAGE 60
++#define FT_MIN_COMMON 3
++/* Names (without extension) longer than this are only compared for
++ * equality. */
++#define FT_MAX_NAME_CMP 255
++/* Same-directory, directory, similar and size tiers: at most this many
++ * candidates (nearest in size first) are compared with each missing file. */
++#define FT_SIMILAR_LIMIT 256
++/* Basename tier: candidates with the same name are sorted by their
++ * directories from the deepest component up, so the best-placed ones are
++ * next to the missing file's own position; this many on each side are
++ * examined. */
++#define FT_NAME_WINDOW 16
++/* At most this many proposals are kept per missing file and tier. */
++#define FT_MAX_PROPOSALS 4
++/* Without --checksum, exact matches are only paired within groups of at
++ * most this many files sharing size and mtime; larger groups are left to
++ * the delta tiers. */
++#define FT_MAX_KEY_GROUP 1000
++
++#define FT_NO_RANK 0xFFFFFFFFU
++
++/* Candidate flags. */
++#define FTC_CLAIMED 0x01	/* given to a missing file as a delta basis */
++#define FTC_SUM_DONE 0x02	/* cand_sums[] holds this file's checksum */
++#define FTC_SUM_BAD 0x04	/* in the transfer, and its checksum differs from
++				 * the sender's: this run will rewrite it */
++
++/* Tiers, for statistics. */
++enum { FT_TIER_EXACT, FT_TIER_BASENAME, FT_TIER_SAMEDIR, FT_TIER_DIRECTORY,
++       FT_TIER_SIMILAR, FT_TIER_SIZE, FT_TIER_CNT };
++
++/* A file in the destination that may serve as a basis. */
++struct ft_cand {
++	const char *path;	/* relative to the destination root (in the arena) */
++	struct file_struct *xfer_file; /* its file-list entry when the path is part
++				 * of the transfer (an up-to-date file); NULL
++				 * for an extraneous file */
++	OFF_T size;		/* size in bytes */
++	time_t mtime;		/* modification time, seconds... */
++	uint32 mtime_nsec;	/* ...and nanoseconds (0 if unknown) */
++	dev_t dev;		/* device and inode: the generator checks that */
++	ino_t ino;		/* the file did not change before using it */
++	uint16 dirlen;		/* length of the directory part, 0 at the top */
++	uint16 ext_off;		/* offset of the extension (the last ".x") in
++				 * path, or of the terminating '\0' if none */
++	uchar flags;		/* FTC_* bits */
++};
++
++/* A sibling-based guess: files of new_dir came from old_dir. */
++struct ft_dirpair {
++	const char *new_dir;	/* file->dirname of a matched file, or "" */
++	const char *old_dir;	/* the candidate's directory (points into its path) */
++	int old_dirlen;		/* length of old_dir */
++};
++
++/* A proposed (missing file, candidate) pairing for the delta tiers. */
++struct ft_pair {
++	int32 file;		/* index in first_flist->files */
++	int32 cand;		/* index in cands */
++	uint32 rank;		/* lower is better */
++	OFF_T gap;		/* size difference, the tie-breaker */
++	uchar tier;		/* FT_TIER_* (statistics) */
++};
++
++/* A deletion that waits for the end of the transfer. */
++struct ft_deferred {
++	char *path;		/* as passed to delete_item() */
++	uint16 mode;		/* the item's mode at the time */
++	uint16 flags;		/* the delete_item() flags */
++};
++
++/* All candidates found by the walk. */
++static struct ft_cand *cands;
++static int cand_cnt, cand_alloc;
++/* Checksums of candidates (MAX_DIGEST_LEN bytes each), only with -c. */
++static char *cand_sums;
++/* Storage for candidate paths, carved from large blocks. */
++static char *arena_ptr;
++static size_t arena_left;
++
++/* The map, indexed like first_flist->files: the candidate chosen for each
++ * file (-1 for none) and its kind (FT_KIND_*). */
++static int32 *match_cand;
++static uchar *match_kind;
++static int match_cnt;		/* entries in match_cand[] and match_kind[] */
++static int ndx_base;		/* first_flist->ndx_start: wire ndx -> index */
++static int tier_counts[FT_TIER_CNT]; /* matches per tier (debug output) */
++
++/* Proposals collected by the current delta tier. */
++static struct ft_pair *pairs;
++static int pair_cnt, pair_alloc;
++
++/* Sorted paths of the extraneous candidates in use, for deferral. */
++static const char **busy;
++static int busy_cnt;
++/* Deletions put off until fuzzy_tree_flush_deletes(). */
++static int deferring;		/* set while deletions may be deferred */
++static struct ft_deferred *deferred;
++static int deferred_cnt, deferred_alloc;
++
++static dev_t root_dev;		/* device of the destination root (for -x) */
++static int clone_ok;		/* reflinks work in the destination root */
++static dev_t clone_dev;		/* ...on this device */
++static struct ft_cand *cmp_cands; /* the array the comparators sort into */
++
++static const char *arena_strdup(const char *s, size_t len)
++{
++	char *p;
++
++	if (len + 1 > arena_left) {
++		size_t sz = len + 1 > 256 * 1024 ? len + 1 : 256 * 1024;
++		arena_ptr = new_array(char, sz);
++		arena_left = sz;
++	}
++	p = arena_ptr;
++	memcpy(p, s, len);
++	p[len] = '\0';
++	arena_ptr += len + 1;
++	arena_left -= len + 1;
++	return p;
++}
++
++static inline const char *cand_base(const struct ft_cand *c)
++{
++	return c->path + (c->dirlen ? c->dirlen + 1 : 0);
++}
++
++static inline const char *cand_ext(const struct ft_cand *c)
++{
++	return c->path + c->ext_off;
++}
++
++/* The extension of a basename, including the dot, or "" (a leading dot is
++ * a hidden-file prefix, not an extension). */
++static const char *name_ext(const char *base)
++{
++	const char *dot = strrchr(base, '.');
++	if (!dot || dot == base)
++		return base + strlen(base);
++	return dot;
++}
++
++static int size_within(OFF_T want, OFF_T have, int factor)
++{
++	if (have <= 0)
++		return 0;
++	if (have > want)
++		return have / factor <= want;
++	return want / factor <= have;
++}
++
++static OFF_T size_gap(OFF_T a, OFF_T b)
++{
++	return a > b ? a - b : b - a;
++}
++
++/* Number of identical trailing directory components of two directory
++ * strings ("" is the top level). */
++static int common_dir_suffix(const char *d1, int len1, const char *d2, int len2)
++{
++	int n = 0;
++
++	while (len1 > 0 && len2 > 0) {
++		int s1 = len1, s2 = len2;
++		while (s1 > 0 && d1[s1-1] != '/')
++			s1--;
++		while (s2 > 0 && d2[s2-1] != '/')
++			s2--;
++		if (len1 - s1 != len2 - s2 || memcmp(d1 + s1, d2 + s2, len1 - s1) != 0)
++			break;
++		n++;
++		len1 = s1 ? s1 - 1 : 0;
++		len2 = s2 ? s2 - 1 : 0;
++	}
++	return n;
++}
++
++/* Compare two directory strings component by component, deepest first
++ * ("x/b/c" sorts next to "a/b/c"), so that directories with the longest
++ * common trailing path are adjacent once sorted. */
++static int cmp_dir_rev(const char *d1, int l1, const char *d2, int l2)
++{
++	while (l1 > 0 && l2 > 0) {
++		int s1 = l1, s2 = l2, n1, n2, diff;
++		while (s1 > 0 && d1[s1-1] != '/')
++			s1--;
++		while (s2 > 0 && d2[s2-1] != '/')
++			s2--;
++		n1 = l1 - s1;
++		n2 = l2 - s2;
++		diff = memcmp(d1 + s1, d2 + s2, n1 < n2 ? n1 : n2);
++		if (diff)
++			return diff;
++		if (n1 != n2)
++			return n1 < n2 ? -1 : 1;
++		l1 = s1 ? s1 - 1 : 0;
++		l2 = s2 ? s2 - 1 : 0;
++	}
++	return (l1 > 0) - (l2 > 0);
++}
++
++static int file_dirlen(struct file_struct *file)
++{
++	return file->dirname ? (int)strlen(file->dirname) : 0;
++}
++
++static const char *file_dir(struct file_struct *file)
++{
++	return file->dirname ? file->dirname : "";
++}
++
++static void add_cand(const char *path, int dirlen, const struct stat *st,
++		     struct file_struct *xfer_file)
++{
++	struct ft_cand *c;
++	size_t len = strlen(path);
++
++	if (len > 0xFFFF)
++		return;
++	if (cand_cnt == cand_alloc) {
++		cand_alloc = cand_alloc ? cand_alloc * 2 : 1024;
++		cands = realloc_array(cands, struct ft_cand, cand_alloc);
++	}
++	c = &cands[cand_cnt++];
++	memset(c, 0, sizeof *c);
++	c->path = arena_strdup(path, len);
++	c->xfer_file = xfer_file;
++	c->dirlen = dirlen;
++	c->ext_off = name_ext(cand_base(c)) - c->path;
++	c->size = st->st_size;
++	c->mtime = st->st_mtime;
++#ifdef ST_MTIME_NSEC
++	c->mtime_nsec = st->ST_MTIME_NSEC;
++#endif
++	c->dev = st->st_dev;
++	c->ino = st->st_ino;
++}
++
++static int daemon_excluded(const char *path, int is_dir)
++{
++	return daemon_filter_list.head
++	    && check_filter(&daemon_filter_list, FLOG, path, is_dir) < 0;
++}
++
++/* Would the generator leave this file of the transfer alone (rsync's quick
++ * check)?  Only such files can be a stable basis for another file. */
++static int xfer_up_to_date(struct file_struct *file, const struct stat *st)
++{
++	uint32 nsec = 0;
++
++	if (ignore_times || st->st_size != F_LENGTH(file))
++		return 0;
++	if (size_only > 0)
++		return 1;
++#ifdef ST_MTIME_NSEC
++	nsec = st->ST_MTIME_NSEC;
++#endif
++	return same_time(st->st_mtime, nsec, file->modtime, F_MOD_NSEC_or_0(file));
++}
++
++#if defined AT_FDCWD && defined O_NOFOLLOW && defined O_DIRECTORY
++/* Walk the directory open on dfd (which this function closes), whose path
++ * relative to the destination root is path[0..plen). */
++static void walk_dir(int dfd, char *path, int plen)
++{
++	struct dirent *di;
++	DIR *d;
++
++	if (!(d = fdopendir(dfd))) {
++		close(dfd);
++		return;
++	}
++
++	while ((di = readdir(d)) != NULL) {
++		const char *name = di->d_name;
++		int nlen = strlen(name), len;
++		struct stat st;
++
++		if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])))
++			continue;
++		len = plen ? plen + 1 + nlen : nlen;
++		if (len >= MAXPATHLEN)
++			continue;
++		if (plen) {
++			path[plen] = '/';
++			memcpy(path + plen + 1, name, nlen + 1);
++		} else
++			memcpy(path, name, nlen + 1);
++
++		if (fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) < 0)
++			continue;
++
++		if (S_ISDIR(st.st_mode)) {
++			int sub;
++			if (one_file_system && st.st_dev != root_dev)
++				continue;
++			if (daemon_excluded(path, 1))
++				continue;
++			sub = openat(dirfd(d), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++			if (sub >= 0)
++				walk_dir(sub, path, len);
++		} else if (S_ISREG(st.st_mode) && st.st_size > 0) {
++			int j;
++			if (daemon_excluded(path, 0))
++				continue;
++			if ((j = flist_find_name(first_flist, path, -1)) < 0)
++				add_cand(path, plen, &st, NULL);
++			else {
++				/* Part of the transfer: usable only if rsync
++				 * will not rewrite it. */
++				struct file_struct *f = first_flist->sorted[j];
++				if (F_IS_ACTIVE(f) && S_ISREG(f->mode) && xfer_up_to_date(f, &st))
++					add_cand(path, plen, &st, f);
++			}
++		}
++		path[plen] = '\0';
++	}
++	path[plen] = '\0';
++	closedir(d);
++}
++#endif
++
++/* Checksum of candidate c (computed once, only with -c). */
++static const char *cand_sum(struct ft_cand *c)
++{
++	char *sum = cand_sums + (size_t)(c - cands) * MAX_DIGEST_LEN;
++
++	if (!(c->flags & FTC_SUM_DONE)) {
++		STRUCT_STAT st;
++		memset(&st, 0, sizeof st);
++		st.st_size = c->size;
++		st.st_mtime = c->mtime;
++		file_checksum(c->path, &st, sum);
++		c->flags |= FTC_SUM_DONE;
++		if (c->xfer_file && memcmp(sum, F_SUM(c->xfer_file), flist_csum_len) != 0)
++			c->flags |= FTC_SUM_BAD;
++	}
++	return sum;
++}
++
++/* Is candidate c's content stable for this run?  An up-to-date file of the
++ * transfer is rewritten anyway when -c finds its checksum differs. */
++static int cand_stable(struct ft_cand *c)
++{
++	if (!c->xfer_file || always_checksum <= 0)
++		return 1;
++	cand_sum(c);
++	return !(c->flags & FTC_SUM_BAD);
++}
++
++static int cmp_by_size(const void *p1, const void *p2)
++{
++	const struct ft_cand *a = &cmp_cands[*(const int32 *)p1];
++	const struct ft_cand *b = &cmp_cands[*(const int32 *)p2];
++
++	if (a->size != b->size)
++		return a->size < b->size ? -1 : 1;
++	if (a->mtime != b->mtime)
++		return a->mtime < b->mtime ? -1 : 1;
++	if (a->mtime_nsec != b->mtime_nsec)
++		return a->mtime_nsec < b->mtime_nsec ? -1 : 1;
++	return strcmp(a->path, b->path);
++}
++
++/* Order of the basename tier: name (ignoring case), then directory deepest
++ * component first. */
++static int cmp_name_key(const char *b1, const char *d1, int dl1,
++			const char *b2, const char *d2, int dl2)
++{
++	int diff = strcasecmp(b1, b2);
++	return diff ? diff : cmp_dir_rev(d1, dl1, d2, dl2);
++}
++
++static int cmp_by_name(const void *p1, const void *p2)
++{
++	const struct ft_cand *a = &cmp_cands[*(const int32 *)p1];
++	const struct ft_cand *b = &cmp_cands[*(const int32 *)p2];
++	int diff = cmp_name_key(cand_base(a), a->path, a->dirlen,
++				cand_base(b), b->path, b->dirlen);
++
++	return diff ? diff : strcmp(a->path, b->path);
++}
++
++static int cmp_by_ext_size(const void *p1, const void *p2)
++{
++	const struct ft_cand *a = &cmp_cands[*(const int32 *)p1];
++	const struct ft_cand *b = &cmp_cands[*(const int32 *)p2];
++	int diff = strcasecmp(cand_ext(a), cand_ext(b));
++
++	if (diff)
++		return diff;
++	if (a->size != b->size)
++		return a->size < b->size ? -1 : 1;
++	return strcmp(a->path, b->path);
++}
++
++/* Order of the directory tiers: directory, extension (ignoring case), size.
++ * The candidates of one directory and extension are then contiguous and
++ * sorted by size. */
++static int cmp_dir_key(const char *d1, int l1, const char *d2, int l2)
++{
++	int diff = memcmp(d1, d2, l1 < l2 ? l1 : l2);
++	return diff ? diff : l1 - l2;
++}
++
++static int cmp_by_dir_ext_size(const void *p1, const void *p2)
++{
++	const struct ft_cand *a = &cmp_cands[*(const int32 *)p1];
++	const struct ft_cand *b = &cmp_cands[*(const int32 *)p2];
++	int diff = cmp_dir_key(a->path, a->dirlen, b->path, b->dirlen);
++
++	if (diff)
++		return diff;
++	if ((diff = strcasecmp(cand_ext(a), cand_ext(b))) != 0)
++		return diff;
++	if (a->size != b->size)
++		return a->size < b->size ? -1 : 1;
++	return strcmp(a->path, b->path);
++}
++
++/* Order wanted files (file-list indexes) by size, mtime and nanoseconds,
++ * to find the files that share an identity key. */
++static int cmp_wanted_key(const void *p1, const void *p2)
++{
++	struct file_struct *a = first_flist->files[*(const int32 *)p1];
++	struct file_struct *b = first_flist->files[*(const int32 *)p2];
++	uint32 an = F_MOD_NSEC_or_0(a), bn = F_MOD_NSEC_or_0(b);
++
++	if (F_LENGTH(a) != F_LENGTH(b))
++		return F_LENGTH(a) < F_LENGTH(b) ? -1 : 1;
++	if (a->modtime != b->modtime)
++		return a->modtime < b->modtime ? -1 : 1;
++	if (an != bn)
++		return an < bn ? -1 : 1;
++	return strcmp(a->basename, b->basename);
++}
++
++static int cmp_str(const void *p1, const void *p2)
++{
++	return strcmp(*(const char * const *)p1, *(const char * const *)p2);
++}
++
++static int cmp_dirpair(const void *p1, const void *p2)
++{
++	const struct ft_dirpair *a = p1, *b = p2;
++	return strcmp(a->new_dir, b->new_dir);
++}
++
++static int32 *sorted_index(int (*cmp)(const void *, const void *))
++{
++	int32 *idx = new_array(int32, cand_cnt);
++	int i;
++
++	for (i = 0; i < cand_cnt; i++)
++		idx[i] = i;
++	cmp_cands = cands;
++	qsort(idx, cand_cnt, sizeof idx[0], cmp);
++	return idx;
++}
++
++/* How well a candidate is placed for a file: +1000 for the same name
++ * (ignoring case), +1 more if the case agrees too, +2 per identical trailing
++ * directory component. */
++static int path_score(struct ft_cand *c, struct file_struct *file)
++{
++	const char *base = cand_base(c);
++	int score = common_dir_suffix(c->path, c->dirlen, file_dir(file), file_dirlen(file)) * 2;
++
++	if (strcasecmp(base, file->basename) == 0)
++		score += strcmp(base, file->basename) == 0 ? 1001 : 1000;
++	return score;
++}
++
++/* Similarity of two names with the same extension, compared without the
++ * extension and ignoring case: the longest common substring must cover
++ * FT_NAME_COVERAGE percent of the shorter name.  Returns a rank (lower is
++ * better: more coverage, then closer lengths) or FT_NO_RANK. */
++static uint32 name_rank(const char *n1, int l1, const char *n2, int l2)
++{
++	unsigned short row[2][FT_MAX_NAME_CMP + 1];
++	int minlen = l1 < l2 ? l1 : l2, best = 0, i, j, cov;
++
++	if (minlen <= 0)
++		return FT_NO_RANK;
++	if (l1 > FT_MAX_NAME_CMP || l2 > FT_MAX_NAME_CMP || minlen < FT_MIN_COMMON) {
++		/* Too long or too short to judge: only equal names count. */
++		return l1 == l2 && strncasecmp(n1, n2, l1) == 0 ? 0 : FT_NO_RANK;
++	}
++	memset(row, 0, sizeof row);
++	for (i = 1; i <= l1; i++) {
++		unsigned short *cur = row[i & 1], *prev = row[!(i & 1)];
++		for (j = 1; j <= l2; j++) {
++			if (tolower((uchar)n1[i-1]) == tolower((uchar)n2[j-1])) {
++				cur[j] = prev[j-1] + 1;
++				if (cur[j] > best)
++					best = cur[j];
++			} else
++				cur[j] = 0;
++		}
++	}
++	if (best < FT_MIN_COMMON || best * 100 < minlen * FT_NAME_COVERAGE)
++		return FT_NO_RANK;
++	cov = best * 1000 / minlen;
++	return (uint32)(1000 - cov) << 16 | (uint32)(l1 > l2 ? l1 - l2 : l2 - l1);
++}
++
++/* name_rank() for a candidate and a file (extensions already equal). */
++static uint32 cand_name_rank(struct ft_cand *c, struct file_struct *file)
++{
++	const char *base = cand_base(c);
++	return name_rank(base, cand_ext(c) - base,
++			 file->basename, name_ext(file->basename) - file->basename);
++}
++
++static void set_match(int i, int32 c, int kind, int tier)
++{
++	match_cand[i] = c;
++	match_kind[i] = kind;
++	tier_counts[tier]++;
++	if (kind != FT_KIND_EXACT)
++		cands[c].flags |= FTC_CLAIMED;
++}
++
++/* Is candidate c an exact match for file, i.e. can its content be adopted
++ * without any verification?  This is stricter than rsync's quick check,
++ * which only ever compares a file with the old version of the same name:
++ *  - with --checksum, the whole-file checksums must agree;
++ *  - otherwise size and mtime must agree down to the same non-zero
++ *    nanoseconds (--size-only and --ignore-times do not weaken this).
++ * A whole-second mtime is too common to identify a file in another place
++ * (archive extraction, FAT, protocol < 31), even with the same name.
++ * Anything else can still be a (verified) delta basis. */
++static int exact_match(struct ft_cand *c, struct file_struct *file)
++{
++	uint32 nsec;
++
++	if (c->size != F_LENGTH(file) || !cand_stable(c))
++		return 0;
++	if (always_checksum > 0)
++		return memcmp(cand_sum(c), F_SUM(file), flist_csum_len) == 0;
++	if (ignore_times || c->mtime != file->modtime)
++		return 0;
++	nsec = F_MOD_NSEC_or_0(file);
++	return nsec != 0 && nsec == c->mtime_nsec;
++}
++
++/* Without --checksum, size and mtime (to the nanosecond) only identify a
++ * file in another place if the pairing is unambiguous: candidate c must be
++ * the single best-placed match for the missing file (same name first, then
++ * the longest common directory suffix), and that file must in turn be the
++ * single best-placed of the missing files that share the key.  Files
++ * stamped with one time (touch -r, cp -p of a batch, ...) would otherwise be
++ * paired arbitrarily; ambiguous ones are left to the verified delta tiers. */
++static void tier_exact(int32 *wanted, int wanted_cnt, int32 *by_size)
++{
++	int32 *by_key = NULL;
++	int *grp_start = NULL, *grp_end = NULL;
++	int w;
++
++	if (always_checksum <= 0) {
++		int start, j;
++		by_key = new_array(int32, wanted_cnt);
++		memcpy(by_key, wanted, wanted_cnt * sizeof (int32));
++		qsort(by_key, wanted_cnt, sizeof (int32), cmp_wanted_key);
++		grp_start = new_array0(int, match_cnt);
++		grp_end = new_array0(int, match_cnt);
++		for (start = 0; start < wanted_cnt; start = j) {
++			struct file_struct *f0 = first_flist->files[by_key[start]];
++			int m;
++			for (j = start + 1; j < wanted_cnt; j++) {
++				struct file_struct *f = first_flist->files[by_key[j]];
++				if (F_LENGTH(f) != F_LENGTH(f0) || f->modtime != f0->modtime
++				 || F_MOD_NSEC_or_0(f) != F_MOD_NSEC_or_0(f0))
++					break;
++			}
++			for (m = start; m < j; m++) {
++				grp_start[by_key[m]] = start;
++				grp_end[by_key[m]] = j;
++			}
++		}
++	}
++
++	for (w = 0; w < wanted_cnt; w++) {
++		int i = wanted[w];
++		struct file_struct *file = first_flist->files[i];
++		OFF_T len = F_LENGTH(file);
++		int lo = 0, hi = cand_cnt, best = -1, best_score = -1, tied = 0, n = 0;
++
++		while (lo < hi) {
++			int mid = (lo + hi) / 2;
++			if (cands[by_size[mid]].size < len)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++		for ( ; lo < cand_cnt && cands[by_size[lo]].size == len; lo++) {
++			struct ft_cand *c = &cands[by_size[lo]];
++			int score;
++			if (!exact_match(c, file))
++				continue;
++			n++;
++			score = path_score(c, file);
++			if (score > best_score) {
++				best_score = score;
++				best = by_size[lo];
++				tied = 0;
++			} else if (score == best_score)
++				tied = 1;
++		}
++		if (best >= 0 && by_key) {
++			int gs = grp_start[i], ge = grp_end[i], k;
++			if (tied || n > FT_MAX_KEY_GROUP || ge - gs > FT_MAX_KEY_GROUP)
++				continue;
++			/* Is this file the single best-placed taker of best? */
++			for (k = gs; k < ge; k++) {
++				int other = by_key[k];
++				if (other != i
++				 && path_score(&cands[best], first_flist->files[other]) >= best_score)
++					break;
++			}
++			if (k < ge)
++				continue;
++		}
++		if (best >= 0)
++			set_match(i, best, FT_KIND_EXACT, FT_TIER_EXACT);
++	}
++
++	free(by_key);
++	free(grp_start);
++	free(grp_end);
++}
++
++/* The delta tiers collect proposals per missing file (only its best few are
++ * kept), then hand out candidates best-ranked first, so that a file early in
++ * the list cannot take the basis that suits a later file better. */
++static struct ft_pair best_props[FT_MAX_PROPOSALS];
++static int best_cnt;
++
++static int pair_better(const struct ft_pair *a, const struct ft_pair *b)
++{
++	return a->rank != b->rank ? a->rank < b->rank : a->gap < b->gap;
++}
++
++/* Remember a proposal for the current file if it is among its best. */
++static void consider(int32 file, int32 cand, uint32 rank, OFF_T gap, int tier)
++{
++	struct ft_pair p;
++	int k;
++
++	p.file = file;
++	p.cand = cand;
++	p.rank = rank;
++	p.gap = gap;
++	p.tier = tier;
++	if (best_cnt == FT_MAX_PROPOSALS) {
++		if (!pair_better(&p, &best_props[best_cnt-1]))
++			return;
++		best_cnt--;
++	}
++	for (k = best_cnt; k > 0 && pair_better(&p, &best_props[k-1]); k--)
++		best_props[k] = best_props[k-1];
++	best_props[k] = p;
++	best_cnt++;
++}
++
++/* Move the current file's best proposals to the tier's list. */
++static void propose_best(void)
++{
++	int k;
++
++	for (k = 0; k < best_cnt; k++) {
++		if (pair_cnt == pair_alloc) {
++			pair_alloc = pair_alloc ? pair_alloc * 2 : 1024;
++			pairs = realloc_array(pairs, struct ft_pair, pair_alloc);
++		}
++		pairs[pair_cnt++] = best_props[k];
++	}
++	best_cnt = 0;
++}
++
++static int cmp_pairs(const void *p1, const void *p2)
++{
++	const struct ft_pair *a = p1, *b = p2;
++
++	if (a->rank != b->rank)
++		return a->rank < b->rank ? -1 : 1;
++	if (a->gap != b->gap)
++		return a->gap < b->gap ? -1 : 1;
++	if (a->file != b->file)
++		return a->file < b->file ? -1 : 1;
++	return a->cand < b->cand ? -1 : a->cand > b->cand;
++}
++
++static void assign_proposals(void)
++{
++	int j;
++
++	qsort(pairs, pair_cnt, sizeof pairs[0], cmp_pairs);
++	for (j = 0; j < pair_cnt; j++) {
++		struct ft_pair *p = &pairs[j];
++		struct ft_cand *c = &cands[p->cand];
++		if (match_cand[p->file] >= 0 || c->flags & FTC_CLAIMED || !cand_stable(c))
++			continue;
++		set_match(p->file, p->cand, FT_KIND_DELTA, p->tier);
++	}
++	pair_cnt = 0;
++}
++
++static int still_wanted(int i, OFF_T min_size)
++{
++	return match_cand[i] < 0 && F_LENGTH(first_flist->files[i]) >= min_size;
++}
++
++/* Same name (ignoring case), wherever it is: rank by the common trailing
++ * path, then by size.  Same-named candidates are sorted by directory,
++ * deepest component first, so the best-placed ones sit next to the missing
++ * file's own position in that order: only a small window is examined. */
++static void tier_basename(int32 *wanted, int wanted_cnt, int32 *by_name)
++{
++	int w;
++
++	for (w = 0; w < wanted_cnt; w++) {
++		int i = wanted[w];
++		struct file_struct *file = first_flist->files[i];
++		const char *dir = file_dir(file);
++		int dirlen = file_dirlen(file);
++		OFF_T len = F_LENGTH(file);
++		int lo = 0, hi = cand_cnt, j, end;
++
++		if (!still_wanted(i, 1))
++			continue;
++		while (lo < hi) {
++			int mid = (lo + hi) / 2;
++			struct ft_cand *c = &cands[by_name[mid]];
++			if (cmp_name_key(cand_base(c), c->path, c->dirlen,
++					 file->basename, dir, dirlen) < 0)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++		j = lo > FT_NAME_WINDOW ? lo - FT_NAME_WINDOW : 0;
++		end = lo + FT_NAME_WINDOW < cand_cnt ? lo + FT_NAME_WINDOW : cand_cnt;
++		for ( ; j < end; j++) {
++			struct ft_cand *c = &cands[by_name[j]];
++			int score;
++			if (c->flags & FTC_CLAIMED || strcasecmp(cand_base(c), file->basename) != 0
++			 || !size_within(len, c->size, FT_NEAR_SIZE_FACTOR))
++				continue;
++			score = path_score(c, file);
++			consider(i, by_name[j], 0xFFFFU - (score < 0xFFFF ? score : 0xFFFF),
++				 size_gap(len, c->size), FT_TIER_BASENAME);
++		}
++		propose_best();
++	}
++	assign_proposals();
++}
++
++/* First position in by_dir whose (directory, extension) is not below
++ * (dir, ext) -- or, with upper set, is above it.  ext NULL compares the
++ * directory alone. */
++static int dir_bound(int32 *by_dir, const char *dir, int dirlen, const char *ext, int upper)
++{
++	int lo = 0, hi = cand_cnt;
++
++	while (lo < hi) {
++		int mid = (lo + hi) / 2;
++		struct ft_cand *c = &cands[by_dir[mid]];
++		int diff = cmp_dir_key(c->path, c->dirlen, dir, dirlen);
++		if (diff == 0 && ext)
++			diff = strcasecmp(cand_ext(c), ext);
++		if (diff < 0 || (upper && diff == 0))
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	return lo;
++}
++
++/* Propose candidates of directory dir (direct children) with file's
++ * extension and a size within factor: similar names first, then (same
++ * directory only, as --fuzzy does) a file with the same size and modified
++ * second.  At most FT_SIMILAR_LIMIT candidates, nearest in size first. */
++static void scan_dir(int i, const char *dir, int dirlen, int32 *by_dir,
++		     int factor, int tier)
++{
++	struct file_struct *file = first_flist->files[i];
++	OFF_T len = F_LENGTH(file);
++	const char *ext = name_ext(file->basename);
++	int lo, hi, start, end, examined = 0;
++
++	/* The range of this directory and extension (binary searches: a
++	 * linear scan would make a big directory quadratic). */
++	start = dir_bound(by_dir, dir, dirlen, ext, 0);
++	end = dir_bound(by_dir, dir, dirlen, ext, 1);
++	if (start == end)
++		return;
++
++	lo = start, hi = end;
++	while (lo < hi) {
++		int mid = (lo + hi) / 2;
++		if (cands[by_dir[mid]].size < len)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	hi = lo;
++	lo--;
++	while (examined < FT_SIMILAR_LIMIT) {
++		int use_lo = lo >= start && size_within(len, cands[by_dir[lo]].size, factor);
++		int use_hi = hi < end && size_within(len, cands[by_dir[hi]].size, factor);
++		struct ft_cand *c;
++		int32 ci;
++		uint32 rank;
++		if (!use_lo && !use_hi)
++			break;
++		if (use_lo && use_hi)
++			use_lo = size_gap(len, cands[by_dir[lo]].size) <= size_gap(len, cands[by_dir[hi]].size);
++		ci = use_lo ? by_dir[lo--] : by_dir[hi++];
++		examined++;
++		c = &cands[ci];
++		if (c->flags & FTC_CLAIMED)
++			continue;
++		if ((rank = cand_name_rank(c, file)) != FT_NO_RANK)
++			consider(i, ci, rank, size_gap(len, c->size), tier);
++		else if ((tier == FT_TIER_SAMEDIR || tier == FT_TIER_DIRECTORY)
++		      && c->size == len && c->mtime == file->modtime)
++			consider(i, ci, 0x80000000U, 0, tier);
++	}
++}
++
++/* When nothing with the file's extension was found in its own directory,
++ * look at other extensions there too, as --fuzzy does ("notes.txt" ->
++ * "notes.md"), ranked after every same-extension match.  These are not
++ * sorted by size, so at most FT_SIMILAR_LIMIT are compared. */
++static void scan_dir_other_ext(int i, const char *dir, int dirlen, int32 *by_dir)
++{
++	struct file_struct *file = first_flist->files[i];
++	const char *base = file->basename;
++	int blen = name_ext(base) - base;
++	OFF_T len = F_LENGTH(file);
++	const char *ext = name_ext(base);
++	int lo = dir_bound(by_dir, dir, dirlen, NULL, 0);
++	int end = dir_bound(by_dir, dir, dirlen, NULL, 1);
++	int same_start = dir_bound(by_dir, dir, dirlen, ext, 0);
++	int same_end = dir_bound(by_dir, dir, dirlen, ext, 1);
++	int examined = 0;
++
++	for ( ; lo < end && examined < FT_SIMILAR_LIMIT; lo++) {
++		struct ft_cand *c;
++		const char *cbase;
++		uint32 rank;
++		if (lo == same_start && same_end > same_start) {
++			lo = same_end - 1;	/* skip the file's own extension */
++			continue;
++		}
++		c = &cands[by_dir[lo]];
++		examined++;
++		if (c->flags & FTC_CLAIMED || !size_within(len, c->size, FT_NEAR_SIZE_FACTOR))
++			continue;
++		cbase = cand_base(c);
++		rank = name_rank(cbase, cand_ext(c) - cbase, base, blen);
++		if (rank != FT_NO_RANK)
++			consider(i, by_dir[lo], 0x40000000U | rank, size_gap(len, c->size), FT_TIER_SAMEDIR);
++	}
++}
++
++/* A similar name in the file's own directory, at any size: what --fuzzy
++ * does (a file renamed where it is). */
++static void tier_samedir(int32 *wanted, int wanted_cnt, int32 *by_dir)
++{
++	int w;
++
++	for (w = 0; w < wanted_cnt; w++) {
++		int i = wanted[w];
++		struct file_struct *file = first_flist->files[i];
++		if (!still_wanted(i, 1))
++			continue;
++		scan_dir(i, file_dir(file), file_dirlen(file), by_dir,
++			 FT_NEAR_SIZE_FACTOR, FT_TIER_SAMEDIR);
++		if (!best_cnt)
++			scan_dir_other_ext(i, file_dir(file), file_dirlen(file), by_dir);
++		propose_best();
++	}
++	assign_proposals();
++}
++
++/* A similar name with the same extension in the directory that
++ * already-matched files of the same new directory came from. */
++static void tier_directory(int32 *wanted, int wanted_cnt, int32 *by_dir)
++{
++	struct ft_dirpair *dirs;
++	int dir_cnt = 0, w, i;
++
++	dirs = new_array(struct ft_dirpair, match_cnt);
++	for (i = 0; i < match_cnt; i++) {
++		struct file_struct *file;
++		struct ft_cand *c;
++		if (match_cand[i] < 0)
++			continue;
++		c = &cands[match_cand[i]];
++		if (c->xfer_file)	/* a copy, not a move: no hint */
++			continue;
++		file = first_flist->files[i];
++		if (cmp_dir_key(c->path, c->dirlen, file_dir(file), file_dirlen(file)) == 0)
++			continue;	/* same directory: tier_samedir() did it */
++		dirs[dir_cnt].new_dir = file_dir(file);
++		dirs[dir_cnt].old_dir = c->path;
++		dirs[dir_cnt].old_dirlen = c->dirlen;
++		dir_cnt++;
++	}
++	if (!dir_cnt) {
++		free(dirs);
++		return;
++	}
++	qsort(dirs, dir_cnt, sizeof dirs[0], cmp_dirpair);
++
++	for (w = 0; w < wanted_cnt; w++) {
++		struct ft_dirpair key = { NULL, NULL, 0 }, *d;
++
++		i = wanted[w];
++		if (!still_wanted(i, FT_MIN_NAME_SIZE))
++			continue;
++		key.new_dir = file_dir(first_flist->files[i]);
++		if (!(d = bsearch(&key, dirs, dir_cnt, sizeof dirs[0], cmp_dirpair)))
++			continue;
++		scan_dir(i, d->old_dir, d->old_dirlen, by_dir, FT_SIZE_FACTOR, FT_TIER_DIRECTORY);
++		propose_best();
++	}
++	free(dirs);
++	assign_proposals();
++}
++
++/* Anywhere: a similar name with the same extension and a similar size, or
++ * failing that (size tier), the same extension and nearly the same size.
++ * Name matches always rank before size-only matches; among them, nearer
++ * paths and closer lengths win. */
++static void tier_similar(int32 *wanted, int wanted_cnt, int32 *by_ext)
++{
++	int w;
++
++	for (w = 0; w < wanted_cnt; w++) {
++		int i = wanted[w];
++		struct file_struct *file = first_flist->files[i];
++		OFF_T len = F_LENGTH(file);
++		const char *ext = name_ext(file->basename);
++		int lo, hi, start, end, examined = 0;
++
++		if (!still_wanted(i, FT_MIN_NAME_SIZE))
++			continue;
++
++		/* The range of candidates with the same extension... */
++		lo = 0, hi = cand_cnt;
++		while (lo < hi) {
++			int mid = (lo + hi) / 2;
++			if (strcasecmp(cand_ext(&cands[by_ext[mid]]), ext) < 0)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++		start = lo;
++		hi = cand_cnt;
++		while (lo < hi) {
++			int mid = (lo + hi) / 2;
++			if (strcasecmp(cand_ext(&cands[by_ext[mid]]), ext) <= 0)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++		end = lo;
++		if (start == end)
++			continue;
++
++		/* ...then walk outwards from the closest size, nearest first. */
++		lo = start, hi = end;
++		while (lo < hi) {
++			int mid = (lo + hi) / 2;
++			if (cands[by_ext[mid]].size < len)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++		hi = lo;
++		lo--;
++		while (examined < FT_SIMILAR_LIMIT) {
++			int use_lo = lo >= start && size_within(len, cands[by_ext[lo]].size, FT_SIZE_FACTOR);
++			int use_hi = hi < end && size_within(len, cands[by_ext[hi]].size, FT_SIZE_FACTOR);
++			struct ft_cand *c;
++			int32 ci;
++			uint32 rank;
++			OFF_T gap;
++			int near;
++			if (!use_lo && !use_hi)
++				break;
++			if (use_lo && use_hi)
++				use_lo = size_gap(len, cands[by_ext[lo]].size) <= size_gap(len, cands[by_ext[hi]].size);
++			ci = use_lo ? by_ext[lo--] : by_ext[hi++];
++			examined++;
++			c = &cands[ci];
++			if (c->flags & FTC_CLAIMED)
++				continue;
++			gap = size_gap(len, c->size);
++			near = common_dir_suffix(c->path, c->dirlen, file_dir(file), file_dirlen(file));
++			near = 0xFF - (near < 0xFF ? near : 0xFF);
++			if ((rank = cand_name_rank(c, file)) != FT_NO_RANK) {
++				/* coverage, then nearer path, then closer length */
++				uint32 lendiff = rank & 0xFFFF;
++				rank = (rank & 0xFFFF0000U) | near << 8 | (lendiff < 0xFF ? lendiff : 0xFF);
++				consider(i, ci, rank, gap, FT_TIER_SIMILAR);
++			} else if (len >= FT_MIN_SIZE_TIER && gap <= len / 1000 * FT_SIZE_TIER_PERMILLE) {
++				/* after every name match; closer size, nearer path */
++				uint32 permille = (uint32)(gap * 1000 / len);
++				consider(i, ci, 0x80000000U | permille << 8 | near, gap, FT_TIER_SIZE);
++			}
++		}
++		propose_best();
++	}
++	assign_proposals();
++}
++
++/* Can files in the destination share data by reflink (FICLONE)?  Tried
++ * once, in the destination root, with two unnamed temporary files
++ * (O_TMPFILE), so nothing appears in the destination.  Where O_TMPFILE is
++ * not supported (NFS), two named temporary files are used and removed at
++ * once, except with --dry-run, which then assumes no reflinks.  On NFS the
++ * clone is done by the server (NFSv4.2 CLONE), so this tests the whole
++ * client/server path. */
++static int probe_clone(void)
++{
++	char buf[4096], tmp1[32], tmp2[32];
++	int a = -1, b = -1, ok = 0, named = 0;
++
++	memset(buf, 'x', sizeof buf);
++#ifdef O_TMPFILE
++	a = open(".", O_TMPFILE | O_RDWR, 0600);
++#endif
++	if (a < 0) {
++		if (dry_run)
++			return 0;
++		strlcpy(tmp1, ".fuzzy-tree-probe.XXXXXX", sizeof tmp1);
++		strlcpy(tmp2, ".fuzzy-tree-probe.XXXXXX", sizeof tmp2);
++		if ((a = do_mkstemp(tmp1, 0600)) < 0)
++			return 0;
++		if ((b = do_mkstemp(tmp2, 0600)) < 0) {
++			close(a);
++			do_unlink(tmp1);
++			return 0;
++		}
++		named = 1;
++	}
++#ifdef O_TMPFILE
++	else
++		b = open(".", O_TMPFILE | O_RDWR, 0600);
++#endif
++	if (b >= 0 && write(a, buf, sizeof buf) == (ssize_t)sizeof buf)
++		ok = do_clone_fd(b, a) == 0;
++	if (b >= 0)
++		close(b);
++	close(a);
++	if (named) {
++		do_unlink(tmp1);
++		do_unlink(tmp2);
++	}
++	return ok;
++}
++
++/* Should a local copy, which defaults to whole files, use a delta update
++ * with the basis st instead?  Only where the new file can start as a
++ * reflink clone of the basis (same filesystem, reflinks supported, and the
++ * receiver's temporary-file path, which --inplace and --sparse bypass):
++ * then only the changed blocks are written.  Without reflinks a delta only
++ * adds reads, so the whole-file default stands.  An explicit --whole-file
++ * or --no-whole-file is always obeyed. */
++/* The generator's local copies are written by a process whose statistics
++ * are not reported: it counts their blocks here, in memory shared with the
++ * receiver (set up before the fork), and the receiver adds them to its own
++ * count of blocks written (see fuzzy_tree_copied_blocks()). */
++static int64 *gen_blocks;
++
++static void share_block_count(void)
++{
++#if defined HAVE_MMAP && defined MAP_SHARED && defined MAP_ANONYMOUS
++	void *p = mmap(NULL, sizeof (int64), PROT_READ | PROT_WRITE,
++		       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++	if (p != MAP_FAILED) {
++		gen_blocks = p;
++		*gen_blocks = 0;
++	}
++#endif
++}
++
++/* The generator copied a file, writing this many 4 KiB blocks. */
++void fuzzy_tree_add_blocks(int64 n)
++{
++	if (gen_blocks && n > 0)
++		*gen_blocks += n;
++}
++
++/* The receiver: blocks written by the generator's local copies. */
++int64 fuzzy_tree_copied_blocks(void)
++{
++	return gen_blocks ? *gen_blocks : 0;
++}
++
++/* A local copy without reflinks sends whole files, but a delta match with
++ * the same size and mtime (to the second) is probably the same data under
++ * another name.  When the basis can be hard-linked in place of the new file
++ * (it is extraneous and a --delete option removes it), such a file gets a
++ * delta update anyway: the receiver writes nothing while every block
++ * matches at its own offset, and links the basis if the whole file (and its
++ * checksum) verifies.  This costs a read of both files and the block sums
++ * on the wire, and saves rewriting the data. */
++static int verify_only(void)
++{
++#ifdef SUPPORT_HARD_LINKS
++	return whole_file > 0 && whole_file_implied && !clone_ok && delete_mode
++	    && !inplace && !delay_updates && sparse_files <= 0;
++#else
++	return 0;
++#endif
++}
++
++/* May the delta basis st for file be verified and then linked?  The caller
++ * also checks that the attributes already match (unchanged_attrs()). */
++int fuzzy_tree_verify_link(int ndx, STRUCT_STAT *st, struct file_struct *file)
++{
++#ifdef SUPPORT_HARD_LINKS
++	return delete_mode && !inplace && !delay_updates && sparse_files <= 0
++	    && fuzzy_tree_may_link(ndx) && S_ISREG(st->st_mode) && st->st_size > 0
++	    && st->st_size == F_LENGTH(file) && st->st_mtime == file->modtime;
++#else
++	return 0;
++#endif
++}
++
++int fuzzy_tree_clone_delta(STRUCT_STAT *st)
++{
++	return clone_ok && whole_file_implied && whole_file > 0 && !inplace
++	    && sparse_files <= 0 && S_ISREG(st->st_mode) && st->st_size > 0
++	    && st->st_dev == clone_dev;
++}
++
++/* Build the match map for flist.  Called on the receiving side, in the
++ * destination directory, after the file list is complete and before the
++ * generator/receiver fork. */
++void fuzzy_tree_build(struct file_list *flist, const char *local_name)
++{
++	int32 *wanted, *idx;
++	int wanted_cnt = 0, i, xfer_cands = 0, verify_cnt = 0, whole_cnt = 0;
++	char fbuf[MAXPATHLEN];
++	STRUCT_STAT st;
++
++	if (!fuzzy_tree || !flist || !flist->used || flist != first_flist)
++		return;
++
++	/* A local copy defaults to whole files; find out whether reflinks
++	 * make delta updates worth it here (this also covers files updated
++	 * under their own name, so it is done even with no file missing). */
++	if (whole_file > 0 && whole_file_implied && do_stat(".", &st) == 0) {
++		clone_dev = st.st_dev;
++		clone_ok = probe_clone();
++		if (DEBUG_GTE(FUZZY, 1)) {
++			rprintf(FINFO, "fuzzy-tree: reflinks %s in the destination\n",
++				clone_ok ? "work" : "do not work");
++		}
++	}
++
++	if (local_name || ignore_non_existing > 0)
++		return;
++
++	share_block_count();
++
++	match_cnt = flist->used;
++	ndx_base = flist->ndx_start;
++	match_cand = new_array(int32, match_cnt);
++	match_kind = new_array0(uchar, match_cnt);
++	wanted = new_array(int32, match_cnt);
++
++	for (i = 0; i < match_cnt; i++) {
++		struct file_struct *file = flist->files[i];
++		match_cand[i] = -1;
++		if (!F_IS_ACTIVE(file) || !S_ISREG(file->mode) || !F_LENGTH(file))
++			continue;
++		f_name(file, fbuf);
++		if (do_lstat_at(fbuf, &st) == 0 || errno != ENOENT)
++			continue;
++		wanted[wanted_cnt++] = i;
++	}
++
++	if (!wanted_cnt)
++		goto done;
++
++#if defined AT_FDCWD && defined O_NOFOLLOW && defined O_DIRECTORY
++	{
++		int dfd = open(".", O_RDONLY | O_DIRECTORY);
++		if (dfd >= 0 && do_fstat(dfd, &st) == 0) {
++			root_dev = st.st_dev;
++			fbuf[0] = '\0';
++			walk_dir(dfd, fbuf, 0);
++		} else if (dfd >= 0)
++			close(dfd);
++	}
++#endif
++
++	if (!cand_cnt)
++		goto done;
++	if (always_checksum > 0)
++		cand_sums = new_array(char, (size_t)cand_cnt * MAX_DIGEST_LEN);
++
++	idx = sorted_index(cmp_by_size);
++	/* A daemon only adopts content unseen with checksum verification. */
++	if (!am_daemon || always_checksum > 0)
++		tier_exact(wanted, wanted_cnt, idx);
++	free(idx);
++
++	/* Without delta transfers, only exact matches are useful, except
++	 * for the matches that can be verified and linked (see
++	 * fuzzy_tree_verify_only()). */
++	if (whole_file <= 0 || clone_ok || verify_only()) {
++		idx = sorted_index(cmp_by_name);
++		tier_basename(wanted, wanted_cnt, idx);
++		free(idx);
++		idx = sorted_index(cmp_by_dir_ext_size);
++		tier_samedir(wanted, wanted_cnt, idx);
++		tier_directory(wanted, wanted_cnt, idx);
++		free(idx);
++		idx = sorted_index(cmp_by_ext_size);
++		tier_similar(wanted, wanted_cnt, idx);
++		free(idx);
++	}
++
++	/* A local copy without reflinks sends whole files: keep only the
++	 * delta matches that the receiver can verify and then link. */
++	if (whole_file > 0 && !clone_ok) {
++		for (i = 0; i < wanted_cnt; i++) {
++			int32 n = wanted[i], c = match_cand[n];
++			struct file_struct *file = flist->files[n];
++			if (c < 0 || match_kind[n] == FT_KIND_EXACT)
++				continue;
++			if (cands[c].xfer_file || cands[c].size != F_LENGTH(file)
++			 || cands[c].mtime != file->modtime) {
++				match_cand[n] = -1;
++				match_kind[n] = 0;
++				whole_cnt++;
++			} else
++				verify_cnt++;
++		}
++	}
++
++	/* Remember which extraneous candidates are in use, so that a --delete
++	 * option leaves them in place until the transfer is done. */
++	busy = new_array(const char *, wanted_cnt);
++	for (i = 0; i < wanted_cnt; i++) {
++		int32 c = match_cand[wanted[i]];
++		if (c >= 0 && !cands[c].xfer_file)
++			busy[busy_cnt++] = cands[c].path;
++	}
++	if (busy_cnt) {
++		int j;
++		qsort(busy, busy_cnt, sizeof busy[0], cmp_str);
++		for (i = j = 1; i < busy_cnt; i++) {
++			if (strcmp(busy[i], busy[j-1]) != 0)
++				busy[j++] = busy[i];
++		}
++		busy_cnt = j;
++		deferring = 1;
++	}
++	for (i = 0; i < cand_cnt; i++) {
++		if (cands[i].xfer_file)
++			xfer_cands++;
++	}
++
++  done:
++	free(pairs);
++	pairs = NULL;
++	pair_alloc = 0;
++	/* Say why changed files were not matched on a local copy. */
++	if (whole_file > 0 && whole_file_implied && !clone_ok && INFO_GTE(MISC, 1)) {
++		int n = verify_only() ? whole_cnt : wanted_cnt - tier_counts[FT_TIER_EXACT];
++		if (n > 0) {
++			rprintf(FINFO,
++				"fuzzy-tree: %d missing file%s without an identical match: a local copy"
++				" without reflink support does not use delta bases (--no-whole-file does)\n",
++				n, n == 1 ? "" : "s");
++		}
++	}
++	if (DEBUG_GTE(FUZZY, 1) && (verify_cnt || whole_cnt)) {
++		rprintf(FINFO, "fuzzy-tree: %d match%s to verify, %d sent whole\n",
++			verify_cnt, verify_cnt == 1 ? "" : "es", whole_cnt);
++	}
++	if (DEBUG_GTE(FUZZY, 1)) {
++		rprintf(FINFO,
++			"fuzzy-tree: %d missing, %d candidates (%d in the transfer),"
++			" matched: %d exact, %d basename, %d same-dir, %d directory,"
++			" %d similar, %d size\n",
++			wanted_cnt, cand_cnt, xfer_cands, tier_counts[FT_TIER_EXACT],
++			tier_counts[FT_TIER_BASENAME], tier_counts[FT_TIER_SAMEDIR],
++			tier_counts[FT_TIER_DIRECTORY],
++			tier_counts[FT_TIER_SIMILAR], tier_counts[FT_TIER_SIZE]);
++	}
++	free(wanted);
++}
++
++/* Return the basis path chosen for ndx (or NULL) and its kind. */
++const char *fuzzy_tree_basis(int ndx, int *kind_p)
++{
++	int i = ndx - ndx_base;
++	int32 c;
++
++	if (!match_cand || i < 0 || i >= match_cnt || (c = match_cand[i]) < 0)
++		return NULL;
++	if (kind_p)
++		*kind_p = match_kind[i];
++	return cands[c].path;
++}
++
++/* May an exact match for ndx be hard-linked rather than copied?  Only an
++ * extraneous file (one that a --delete option removes, so the link is a
++ * rename in effect), and not with --inplace, which would later write
++ * through the shared inode into every other name, backups included. */
++int fuzzy_tree_may_link(int ndx)
++{
++	int i = ndx - ndx_base;
++
++	if (!match_cand || i < 0 || i >= match_cnt || match_cand[i] < 0)
++		return 0;
++	return !cands[match_cand[i]].xfer_file && !inplace;
++}
++
++/* Is st still the candidate that was matched for ndx? */
++int fuzzy_tree_unchanged(int ndx, STRUCT_STAT *st)
++{
++	int i = ndx - ndx_base;
++	struct ft_cand *c;
++
++	if (!match_cand || i < 0 || i >= match_cnt || match_cand[i] < 0)
++		return 0;
++	c = &cands[match_cand[i]];
++	return S_ISREG(st->st_mode) && st->st_dev == c->dev && st->st_ino == c->ino
++	    && st->st_size == c->size && st->st_mtime == c->mtime;
++}
++
++static int busy_has(const char *path, int is_dir)
++{
++	int lo = 0, hi = busy_cnt, len = strlen(path);
++
++	while (lo < hi) {
++		int mid = (lo + hi) / 2;
++		if (strcmp(busy[mid], path) < 0)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	if (lo >= busy_cnt)
++		return 0;
++	if (!is_dir)
++		return strcmp(busy[lo], path) == 0;
++	/* Any busy path below this directory?  Those sort right after
++	 * "path" itself, as "path/..." (an unrelated "path-x" sorts before
++	 * "path/", so scan the few names that share the prefix). */
++	for ( ; lo < busy_cnt && strncmp(busy[lo], path, len) == 0; lo++) {
++		if (busy[lo][len] == '/')
++			return 1;
++	}
++	return 0;
++}
++
++/* Called by delete_item(): defer deleting an item that is (or contains) a
++ * basis still to be used.  Returns 1 if the deletion was deferred. */
++int fuzzy_tree_defer_delete(const char *fbuf, uint16 mode, uint16 flags)
++{
++	struct ft_deferred *d;
++
++	if (!deferring || flags & (DEL_MAKE_ROOM | DEL_DIR_IS_EMPTY | DEL_FOR_BACKUP))
++		return 0;
++	while (fbuf[0] == '.' && fbuf[1] == '/')
++		fbuf += 2;
++	if (!(S_ISREG(mode) || S_ISDIR(mode)) || !busy_has(fbuf, S_ISDIR(mode)))
++		return 0;
++
++	if (deferred_cnt == deferred_alloc) {
++		deferred_alloc = deferred_alloc ? deferred_alloc * 2 : 64;
++		deferred = realloc_array(deferred, struct ft_deferred, deferred_alloc);
++	}
++	d = &deferred[deferred_cnt++];
++	if (!(d->path = strdup(fbuf)))
++		out_of_memory("fuzzy_tree_defer_delete");
++	d->mode = mode;
++	d->flags = flags;
++	if (DEBUG_GTE(DEL, 1))
++		rprintf(FINFO, "fuzzy-tree: deferring deletion of %s\n", d->path);
++	return 1;
++}
++
++/* Non-zero once any deletion was deferred.  This stays set after the
++ * flush, because the generator uses it to pick its end-of-run message
++ * sequence both before and after the deferred deletions are done. */
++int fuzzy_tree_deferred_deletes(void)
++{
++	return deferred_cnt;
++}
++
++/* Perform the deferred deletions.  Called once the receiver has finished
++ * with every basis file. */
++void fuzzy_tree_flush_deletes(void)
++{
++	char fbuf[MAXPATHLEN];
++	STRUCT_STAT st;
++	int i;
++
++	if (!deferring)
++		return;
++	deferring = 0;
++	for (i = 0; i < deferred_cnt; i++) {
++		struct ft_deferred *d = &deferred[i];
++		strlcpy(fbuf, d->path, sizeof fbuf);
++		if (!dry_run) {
++			if (do_lstat_at(fbuf, &st) < 0
++			 || (st.st_mode & S_IFMT) != (d->mode & S_IFMT))
++				continue;
++			delete_item(fbuf, st.st_mode, d->flags);
++		} else
++			delete_item(fbuf, d->mode, d->flags);
++		free(d->path);
++		d->path = NULL;
++	}
++}
+diff --git a/generator.c b/generator.c
+index 104369ac..d6880256 100644
+--- a/generator.c
++++ b/generator.c
+@@ -85,6 +85,9 @@ extern int sock_f_out;
+ extern int protocol_version;
+ extern int file_total;
+ extern int fuzzy_basis;
++extern int fuzzy_tree;
++extern struct stats stats;
++extern int whole_file_implied;
+ extern int always_checksum;
+ extern int flist_csum_len;
+ extern char *partial_dir;
+@@ -166,7 +169,8 @@ static void handle_skipped_hlink(struct file_struct *file, int itemizing,
+  * for any directory that a deferred symlink replaces. */
+ #define EARLY_DELAY_DONE_MSG() (!delay_updates && !defer_symlinks)
+ #define EARLY_DELETE_DONE_MSG() \
+-	(!(delete_during == 2 || delete_after || defer_symlinks))
++	(!(delete_during == 2 || delete_after || defer_symlinks \
++	 || fuzzy_tree_deferred_deletes()))
+ 
+ static int start_delete_delay_temp(void)
+ {
+@@ -1498,6 +1502,89 @@ got_nothing_for_ya:
+ 	return -1;
+ }
+ 
++/* Use the --fuzzy-tree match, if any, for a missing regular file.  Returns -2
++ * if the file was created locally (by a hard link or a copy of an identical
++ * file), FNAMECMP_FUZZY if cmpbuf now names a read-only delta basis that is
++ * open on *fd_p, or -1 if there is nothing to use. */
++static int try_fuzzy_tree(struct file_struct *file, char *fname, int ndx,
++			  char *cmpbuf, stat_x *sxp, int itemizing,
++			  enum logcode code, int *fd_p, int *verify_p)
++{
++	const char *path;
++	int kind;
++
++	*verify_p = 0;
++
++	if (!(path = fuzzy_tree_basis(ndx, &kind)))
++		return -1;
++	strlcpy(cmpbuf, path, MAXPATHLEN);
++	/* The candidate must still be the file that was matched. */
++	if (do_lstat_at(cmpbuf, &sxp->st) < 0 || !fuzzy_tree_unchanged(ndx, &sxp->st))
++		return -1;
++
++	if (kind == FT_KIND_EXACT) {
++		int linked = 0;
++#ifdef SUPPORT_HARD_LINKS
++		/* With a --delete option an extraneous old name normally goes
++		 * away, so a hard link amounts to a rename.  Like --link-dest,
++		 * only link a file whose attributes already match, so that
++		 * nothing about the old inode is changed.  (A file that stays,
++		 * or --inplace, gets a copy: see fuzzy_tree_may_link().) */
++		if (delete_mode && fuzzy_tree_may_link(ndx) && unchanged_attrs(cmpbuf, file, sxp)) {
++			/* cmpbuf is inside the destination (no operator path
++			 * here), and the dev/ino check above guards it. */
++			linked = dry_run || hard_link_one(file, fname, cmpbuf, -1, -1, 1);
++		}
++#endif
++		if (!linked && !dry_run) {
++			int64 blocks = stats.touched_blocks_4k;
++			if (copy_altdest_file(cmpbuf, fname, file, -1, NULL) < 0)
++				return -1;
++			fuzzy_tree_add_blocks(stats.touched_blocks_4k - blocks);
++		}
++		if (INFO_GTE(COPY, 1)) {
++			rprintf(FINFO, "found tree basis: %s => %s (%s)\n",
++				cmpbuf, fname, linked ? "link" : "copy");
++		}
++		if (linked && atimes_ndx && !dry_run)
++			set_file_attrs(fname, file, sxp, NULL, 0);
++		if (itemizing) {
++			itemize(cmpbuf, file, ndx, -1, sxp,
++				ITEM_LOCAL_CHANGE | (linked ? ITEM_XNAME_FOLLOWS : 0),
++				0, linked ? cmpbuf : NULL);
++		}
++#ifdef SUPPORT_HARD_LINKS
++		if (preserve_hard_links && F_IS_HLINKED(file))
++			finish_hard_link(file, fname, ndx, &sxp->st, itemizing, code, -1);
++#endif
++		return -2;
++	}
++
++	/* A delta basis is pointless if all the data is sent anyway.  A local
++	 * copy uses one where the basis can be cloned, or where the receiver
++	 * can verify it block by block and then link it instead of writing
++	 * anything (see fuzzy_tree_verify_link()). */
++	if (read_batch)
++		return -1;
++	if (whole_file > 0 && !fuzzy_tree_clone_delta(&sxp->st)) {
++		if (!whole_file_implied || !fuzzy_tree_verify_link(ndx, &sxp->st, file)
++		 || !unchanged_attrs(cmpbuf, file, sxp))
++			return -1;
++		*verify_p = 1;
++	}
++	if (!dry_run && do_xfers) {
++		int fd = secure_relative_open(NULL, cmpbuf, O_RDONLY | O_NOFOLLOW, 0);
++		if (fd < 0)
++			return -1;
++		*fd_p = fd;
++	}
++	if (INFO_GTE(COPY, 1)) {
++		rprintf(FINFO, "found tree basis: %s => %s (%s)\n",
++			cmpbuf, fname, *verify_p ? "verify" : "delta");
++	}
++	return FNAMECMP_FUZZY;
++}
++
+ /* This is only called for non-regular files.  We return -2 if we've finished
+  * handling the file, -3 if we matched one but the destination refused to
+  * hard-link it (the caller creates it instead, and must not report it again),
+@@ -1953,6 +2040,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 	static int fresh_link_fallback_flist = -1;
+ #endif
+ 	struct file_struct *fuzzy_file = NULL;
++	const char *tree_xname = NULL;
++	int xfer_whole = whole_file, tree_verify = 0;
+ 	int fd = -1;
+ 	stat_x sx = {0}, real_sx = {0};
+ 	STRUCT_STAT partial_st;
+@@ -2585,6 +2674,26 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 	} else
+ 		partialptr = NULL;
+ 
++	if (statret != 0 && fuzzy_tree && stat_errno == ENOENT
++#ifdef SUPPORT_HARD_LINKS
++	 && !(preserve_hard_links && F_HLINK_NOT_LAST(file))
++#endif
++	 ) {
++		int j = try_fuzzy_tree(file, fname, ndx, fnamecmpbuf, &sx,
++				       itemizing, code, &fd, &tree_verify);
++		if (j == -2) {
++			if (remove_source_files == 1)
++				goto return_with_success;
++			goto cleanup;
++		}
++		if (j >= 0) {
++			fnamecmp = fnamecmpbuf;
++			fnamecmp_type = j;
++			tree_xname = fnamecmpbuf;
++			statret = 0;
++		}
++	}
++
+ 	if (statret != 0 && fuzzy_basis) {
+ 		if (need_fuzzy_dirlist) {
+ 			const char *dn = file->dirname ? file->dirname : ".";
+@@ -2682,10 +2791,18 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 		statret = 0;
+ 	}
+ 
++	/* --fuzzy-tree: a local copy sends whole files by default, but a basis
++	 * that can be reflink-cloned makes a delta update cheaper: only the
++	 * changed blocks are written (see fuzzy_tree_clone_delta()).  So does
++	 * a tree basis that is verified and then linked. */
++	if (whole_file > 0 && statret == 0 && fuzzy_tree
++	 && (tree_verify || fuzzy_tree_clone_delta(&sx.st)))
++		xfer_whole = 0;
++
+ 	if (!do_xfers)
+ 		goto notify_others;
+ 
+-	if (read_batch || whole_file) {
++	if (read_batch || xfer_whole) {
+ 		if (inplace && make_backups > 0 && fnamecmp_type == FNAMECMP_FNAME) {
+ 			if (!(back_file = make_file(fname, NULL, NULL, 0, NO_FILTERS)))
+ 				goto pretend_missing;
+@@ -2768,7 +2885,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 		if (fnamecmp_type >= FNAMECMP_FUZZY)
+ 			iflags |= ITEM_XNAME_FOLLOWS;
+ 		itemize(fnamecmp, file, -1, real_ret, &real_sx, iflags, fnamecmp_type,
+-			fuzzy_file ? fuzzy_file->basename : NULL);
++			fuzzy_file ? fuzzy_file->basename : tree_xname);
+ 		free_stat_x(&real_sx);
+ 	}
+ 
+@@ -2782,7 +2899,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+ 	if (read_batch)
+ 		goto cleanup;
+ 
+-	if (statret != 0 || whole_file)
++	if (statret != 0 || xfer_whole)
+ 		write_sum_head(f_out, NULL);
+ 	else if (sx.st.st_size <= 0) {
+ 		write_sum_head(f_out, NULL);
+@@ -3325,6 +3442,9 @@ void generate_files(int f_out, const char *local_name)
+ 		do_delayed_deletions(fbuf);
+ 	if (delete_after && !solo_file && file_total > 0)
+ 		do_delete_pass();
++	/* Every --fuzzy-tree basis has been used by now. */
++	if (fuzzy_tree_deferred_deletes())
++		fuzzy_tree_flush_deletes();
+ 
+ 	if (max_delete >= 0 && skipped_deletes) {
+ 		rprintf(FWARNING,
+diff --git a/main.c b/main.c
+index f110a630..21d11066 100644
+--- a/main.c
++++ b/main.c
+@@ -76,6 +76,8 @@ extern unsigned int curr_dir_len;
+ extern int module_id;
+ extern int rsync_port;
+ extern int whole_file;
++extern int whole_file_implied;
++extern int fuzzy_tree;
+ extern int read_batch;
+ extern int write_batch;
+ extern int batch_fd;
+@@ -672,8 +674,10 @@ static pid_t do_cmd(char *cmd, char *machine, char *user, char **remote_argv, in
+ 	} else if (local_server) {
+ 		/* If the user didn't request --[no-]whole-file, force
+ 		 * it on, but only if we're not batch processing. */
+-		if (whole_file < 0 && !write_batch)
++		if (whole_file < 0 && !write_batch) {
+ 			whole_file = 1;
++			whole_file_implied = 1;
++		}
+ 		set_allow_inc_recurse();
+ 		pid = local_child(argc, args, f_in_p, f_out_p, child_main);
+ #ifdef ICONV_CONST
+@@ -1057,6 +1061,11 @@ static int do_recv(int f_in, int f_out, char *local_name)
+ 		match_hard_links(first_flist);
+ #endif
+ 
++	/* Both the generator and the receiver need the --fuzzy-tree map, so
++	 * build it before they are forked. */
++	if (fuzzy_tree)
++		fuzzy_tree_build(first_flist, local_name);
++
+ 	if (fd_pair(error_pipe) < 0) {
+ 		rsyserr(FERROR, errno, "pipe failed in do_recv");
+ 		exit_cleanup(RERR_IPC);
+@@ -1151,6 +1160,8 @@ static int do_recv(int f_in, int f_out, char *local_name)
+ 		send_msg(MSG_STATS, (char*)&stats.total_read, sizeof stats.total_read, 0);
+ 		if (protocol_version >= 33) {
+ 			char b[8];
++			/* Include the local copies made by --fuzzy-tree. */
++			stats.touched_blocks_4k += fuzzy_tree_copied_blocks();
+ 			SIVAL64(b, 0, stats.touched_blocks_4k);
+ 			send_msg(MSG_BLOCK_STATS, b, sizeof b, 0);
+ 		}
+diff --git a/options.c b/options.c
+index 4f26fc99..5d4fb232 100644
+--- a/options.c
++++ b/options.c
+@@ -48,6 +48,7 @@ int make_backups = 0;
+  * @sa disable_deltas_p()
+  **/
+ int whole_file = -1;
++int whole_file_implied = 0; /* set when a local copy defaults to --whole-file */
+ 
+ int append_mode = 0;
+ int keep_dirlinks = 0;
+@@ -143,6 +144,7 @@ int time_only = 0;
+ int daemon_bwlimit = 0;
+ int bwlimit = 0;
+ int fuzzy_basis = 0;
++int fuzzy_tree = 0;
+ size_t bwlimit_writemax = 0;
+ int ignore_existing = 0;
+ int ignore_non_existing = 0;
+@@ -791,6 +793,8 @@ static struct poptOption long_options[] = {
+   {"fuzzy",           'y', POPT_ARG_NONE,   0, 'y', 0, 0 },
+   {"no-fuzzy",         0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
+   {"no-y",             0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
++  {"fuzzy-tree",       0,  POPT_ARG_VAL,    &fuzzy_tree, 1, 0, 0 },
++  {"no-fuzzy-tree",    0,  POPT_ARG_VAL,    &fuzzy_tree, 0, 0, 0 },
+   {"compress",        'z', POPT_ARG_NONE,   0, 'z', 0, 0 },
+   {"old-compress",     0,  POPT_ARG_NONE,   0, OPT_OLD_COMPRESS, 0, 0 },
+   {"new-compress",     0,  POPT_ARG_NONE,   0, OPT_NEW_COMPRESS, 0, 0 },
+@@ -2435,6 +2439,14 @@ int parse_arguments(int *argc_p, const char ***argv_p)
+ 			"--write-batch and --read-batch can not be used together\n");
+ 		goto cleanup;
+ 	}
++	if (fuzzy_tree && (write_batch || read_batch)) {
++		/* A batch records basis choices that depend on the receiving
++		 * tree at the time it was written. */
++		snprintf(err_buf, sizeof err_buf,
++			"--fuzzy-tree cannot be used with --%s-batch\n",
++			read_batch ? "read" : "write");
++		goto cleanup;
++	}
+ 	if (write_batch > 0 || read_batch) {
+ 		if (am_server) {
+ 			rprintf(FINFO,
+@@ -2775,6 +2787,11 @@ int parse_arguments(int *argc_p, const char ***argv_p)
+ 	}
+ 
+ 	if (append_mode) {
++		if (fuzzy_tree) {
++			snprintf(err_buf, sizeof err_buf,
++				 "--append cannot be used with --fuzzy-tree\n");
++			goto cleanup;
++		}
+ 		if (whole_file > 0) {
+ 			snprintf(err_buf, sizeof err_buf,
+ 				 "--append cannot be used with --whole-file\n");
+@@ -3312,6 +3329,8 @@ void server_options(char **args, int *argc_p)
+ 			ADD_SERVER_ARG("--super");
+ 		if (size_only)
+ 			ADD_SERVER_ARG("--size-only");
++		if (fuzzy_tree)
++			ADD_SERVER_ARG("--fuzzy-tree");
+ 		if (do_stats)
+ 			ADD_SERVER_ARG("--stats");
+ 	} else {
+diff --git a/receiver.c b/receiver.c
+index 606d26f0..762b144d 100644
+--- a/receiver.c
++++ b/receiver.c
+@@ -21,6 +21,7 @@
+ 
+ #include "rsync.h"
+ #include "inums.h"
++#include "ifuncs.h"
+ 
+ extern int dry_run;
+ extern int do_xfers;
+@@ -72,6 +73,8 @@ extern struct file_list *cur_flist, *first_flist, *dir_flist;
+ extern filter_rule_list daemon_filter_list;
+ extern OFF_T preallocated_len;
+ extern int fuzzy_basis;
++extern int fuzzy_tree;
++extern int atimes_ndx;
+ 
+ extern struct name_num_item *xfer_sum_nni;
+ extern int xfer_sum_len;
+@@ -84,6 +87,10 @@ static int phase = 0, redoing = 0;
+ static flist_ndx_list batch_redo_list;
+ /* This is non-0 when we are updating the basis file or an identical copy: */
+ static int updating_basis_or_equiv;
++/* --fuzzy-tree: write nothing while every block matches the basis at its
++ * own offset (verify_link), and report a file that turned out to be the
++ * whole basis (verified_same) so that the basis can be linked instead. */
++static int verify_link, verified_same;
+ 
+ #define TMPNAME_SUFFIX ".XXXXXX"
+ #define TMPNAME_SUFFIX_LEN ((int)sizeof TMPNAME_SUFFIX - 1)
+@@ -487,6 +494,22 @@ int open_tmpfile(char *fnametmp, const char *fname, struct file_struct *file)
+ 	return fd;
+ }
+ 
++/* Write the first len bytes of the basis: the part of the new file that a
++ * verify_link transfer has matched so far without writing it. */
++static int write_verified(int fd, struct map_struct *mapbuf, OFF_T len)
++{
++	OFF_T pos;
++
++	for (pos = 0; pos < len; ) {
++		int32 n = len - pos > CHUNK_SIZE ? CHUNK_SIZE : (int32)(len - pos);
++		char *p = map_ptr(mapbuf, pos, n);
++		if (!p || write_file(fd, 0, pos, p, n) != n)
++			return -1;
++		pos += n;
++	}
++	return 0;
++}
++
+ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 			const char *fname, int fd, struct file_struct *file, int inplace_sizing)
+ {
+@@ -500,12 +523,15 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 	char *data;
+ 	int32 i;
+ 	char *map = NULL;
++	int unwritten = 0;
++
++	verified_same = 0;
+ 
+ 	/* Reset the block tracker's per-file state in case the OS reuses an fd. */
+ 	reset_block_tracker();
+ 
+ #ifdef SUPPORT_PREALLOCATION
+-	if (preallocate_files && fd != -1 && total_size > 0 && (!inplace_sizing || total_size > size_r)) {
++	if (preallocate_files && !verify_link && fd != -1 && total_size > 0 && (!inplace_sizing || total_size > size_r)) {
+ 		/* Try to preallocate enough space for file's eventual length.  Can
+ 		 * reduce fragmentation on filesystems like ext4, xfs, and NTFS. */
+ 		if ((preallocated_len = do_fallocate(fd, 0, total_size)) < 0)
+@@ -535,6 +561,8 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 	} else
+ 		mapbuf = NULL;
+ 
++	unwritten = verify_link && fd != -1 && mapbuf && append_mode <= 0;
++
+ 	sum_init(xfer_sum_nni, checksum_seed);
+ 
+ 	if (append_mode > 0) {
+@@ -592,6 +620,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 
+ 			sum_update(data, i);
+ 
++			if (unwritten) {
++				if (write_verified(fd, mapbuf, offset) < 0)
++					goto report_write_error;
++				unwritten = 0;
++			}
+ 			if (fd != -1 && write_file(fd, 0, offset, data, i) != i)
+ 				goto report_write_error;
+ 			offset += i;
+@@ -646,6 +679,13 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 				updating_basis_or_equiv && offset == offset2 ? " (seek)" : "");
+ 		}
+ 
++		/* (Before map_ptr(): writing the basis moves the map window.) */
++		if (unwritten && offset2 != offset) {
++			if (write_verified(fd, mapbuf, offset) < 0)
++				goto report_write_error;
++			unwritten = 0;
++		}
++
+ 		if (mapbuf) {
+ 			map = map_ptr(mapbuf,offset2,len);
+ 
+@@ -653,6 +693,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 			sum_update(map, len);
+ 		}
+ 
++		if (unwritten) {
++			offset += len;
++			continue;
++		}
++
+ 		if (updating_basis_or_equiv) {
+ 			if (offset == offset2 && fd != -1) {
+ 				if (skip_matched(fd, offset, map, len) < 0)
+@@ -666,6 +711,25 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 		offset += len;
+ 	}
+ 
++	if (unwritten) {
++		/* Every block matched in place.  If that is the whole basis and
++		 * the checksum verifies, nothing needs writing at all: the
++		 * caller links the basis. */
++		if (offset == size_r) {
++			if (INFO_GTE(PROGRESS, 1))
++				end_progress(total_size);
++			sum_end(file_sum1);
++			unmap_file(mapbuf);
++			read_buf(f_in, sender_file_sum, xfer_sum_len);
++			if (memcmp(file_sum1, sender_file_sum, xfer_sum_len) != 0)
++				return 0;
++			verified_same = 1;
++			return 1;
++		}
++		if (write_verified(fd, mapbuf, offset) < 0)
++			goto report_write_error;
++	}
++
+ 	if (fd != -1 && offset > 0) {
+ 		if (sparse_files > 0) {
+ 			if (sparse_end(fd, offset, updating_basis_or_equiv) != 0)
+@@ -709,6 +773,64 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ }
+ 
+ 
++/* Do the attributes of the tree basis already match file, as for a hard
++ * link made by the generator (see unchanged_attrs())? */
++static int tree_attrs_match(const char *basis, struct file_struct *file, STRUCT_STAT *stp)
++{
++	stat_x sx;
++	int ret;
++
++	init_stat_x(&sx);
++	sx.st = *stp;
++	ret = unchanged_attrs(basis, file, &sx);
++	free_stat_x(&sx);
++	return ret;
++}
++
++/* Hard-link a verified tree basis to fname, if it is still the file that
++ * was read (stp). */
++static int link_tree_basis(const char *basis, const char *fname, STRUCT_STAT *stp)
++{
++	STRUCT_STAT st;
++
++	if (do_lstat_at(basis, &st) < 0 || !S_ISREG(st.st_mode)
++	 || st.st_dev != stp->st_dev || st.st_ino != stp->st_ino
++	 || st.st_size != stp->st_size || st.st_mtime != stp->st_mtime)
++		return 0;
++	if (do_link_at(basis, fname) < 0) {
++		if (INFO_GTE(NAME, 1)) {
++			rsyserr(FINFO, errno, "link %s => %s failed",
++				full_fname(fname), basis);
++		}
++		return 0;
++	}
++	return 1;
++}
++
++/* Copy the basis into the (still empty) new file after all, when a
++ * verified basis could not be linked. */
++static int fill_from_basis(int fd, int fd_basis, OFF_T len, const char *fname)
++{
++	char buf[CHUNK_SIZE];
++	OFF_T pos = 0;
++	int n;
++
++	if (do_lseek(fd_basis, 0, SEEK_SET) != 0)
++		goto failed;
++	while (pos < len && (n = read(fd_basis, buf, len - pos > (OFF_T)sizeof buf ? (int)sizeof buf : (int)(len - pos))) > 0) {
++		if (write_file(fd, 0, pos, buf, n) != n)
++			goto failed;
++		pos += n;
++	}
++	if (pos == len && flush_write_file(fd) == 0
++	 && (!do_fsync || fsync(fd) == 0))
++		return 0;
++  failed:
++	rsyserr(FERROR_XFER, errno, "copy of the verified basis failed for %s",
++		full_fname(fname));
++	return -1;
++}
++
+ static void discard_receive_data(int f_in, struct file_struct *file)
+ {
+ 	receive_data(f_in, NULL, -1, 0, NULL, -1, file, 0);
+@@ -855,7 +977,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ #ifdef SUPPORT_ACLS
+ 	const char *parent_dirname = "";
+ #endif
+-	int ndx, recv_ok, one_inplace, write_to_device;
++	int ndx, recv_ok, one_inplace, write_to_device, cloned_basis, tree_linked;
++	const char *tree_basis;
+ 	mode_t write_devices_saved_mode = 0;
+ 
+ 	reset_basis_parent_cache();
+@@ -1041,6 +1164,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 		}
+ 
+ 		partialptr = partial_dir ? partial_dir_fname(fname) : fname;
++		tree_basis = NULL;
++		cloned_basis = 0;
+ 
+ 		if (protocol_version >= 29) {
+ 			switch (fnamecmp_type) {
+@@ -1054,6 +1179,15 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 				fnamecmp = get_backup_name(fname);
+ 				break;
+ 			case FNAMECMP_FUZZY:
++				/* A --fuzzy-tree basis comes from our own map; the
++				 * name from the wire only has to agree with it. */
++				if (fuzzy_tree && (tree_basis = fuzzy_tree_basis(ndx, NULL)) != NULL
++				 && strcmp(tree_basis, xname) == 0) {
++					strlcpy(fnamecmpbuf, tree_basis, sizeof fnamecmpbuf);
++					fnamecmp = fnamecmpbuf;
++					break;
++				}
++				tree_basis = NULL;
+ 				if (fuzzy_basis == 0) {
+ 					rprintf(FERROR_XFER, "rsync: refusing malicious fuzzy operation for %s\n", xname);
+ 					exit_cleanup(RERR_PROTOCOL);
+@@ -1131,7 +1265,12 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 			int bdfd;
+ 			BOOL backup_basis = fnamecmp_type == FNAMECMP_BACKUP && inplace && make_backups > 0;
+ 
+-			if (backup_basis && !begin_backup_read())
++			if (tree_basis) {
++				/* --fuzzy-tree: a path below the destination root.
++				 * Refuse any symlink along the way (the tree walk did
++				 * not follow any). */
++				fd1 = secure_relative_open(NULL, tree_basis, O_RDONLY | O_NOFOLLOW, 0);
++			} else if (backup_basis && !begin_backup_read())
+ 				fd1 = -1;
+ 			else if (backup_basis && backup_dir)
+ 				fd1 = open_backup_basis(fnamecmp);
+@@ -1304,11 +1443,35 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 					full_fname(fnametmp));
+ 			} else if (updating_basis_or_equiv)
+ 				cleanup_set(NULL, NULL, file, fd1, fd2);
++			else if (fuzzy_tree && !one_inplace && fd1 != -1 && S_ISREG(st.st_mode)
++			      && st.st_size > 0 && sparse_files <= 0 && !write_to_device) {
++				/* --fuzzy-tree: a file that --inplace has just created
++				 * (still empty) starts as a reflink clone of its basis,
++				 * as a temporary file would. */
++				STRUCT_STAT st2;
++				if (do_fstat(fd2, &st2) == 0 && st2.st_size == 0
++				 && do_clone_fd(fd2, fd1) == 0) {
++					cloned_basis = 1;
++					updating_basis_or_equiv = 1;
++					cleanup_set(NULL, NULL, file, fd1, fd2);
++				}
++			}
+ 		} else {
+ 			fnametmp = fnametmpbuf;
+ 			fd2 = open_tmpfile(fnametmp, fname, file);
+ 			if (fd2 != -1)
+ 				cleanup_set(fnametmp, partialptr, file, fd1, fd2);
++			/* --fuzzy-tree: start the new file as a reflink clone of
++			 * its basis and only write what differs.  Every block that
++			 * matches at its own offset is already in place. */
++			if (fd2 != -1 && fuzzy_tree && fd1 != -1 && S_ISREG(st.st_mode)
++			 && st.st_size > 0 && sparse_files <= 0 && !write_to_device
++			 && do_clone_fd(fd2, fd1) == 0) {
++				cloned_basis = 1;
++				updating_basis_or_equiv = 1;
++				if (DEBUG_GTE(DELTASUM, 2))
++					rprintf(FINFO, "cloned basis %s for %s\n", fnamecmp, fname);
++			}
+ 		}
+ 
+ 		if (fd2 == -1) {
+@@ -1339,8 +1502,29 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 			file->mode = S_IFBLK | (file->mode & ACCESSPERMS);
+ 		}
+ 
++		/* --fuzzy-tree: a tree basis that can take the new file's place
++		 * is verified first, and written out only if it differs. */
++		verify_link = tree_basis && fd1 != -1 && !cloned_basis && !inplace
++			   && !one_inplace && !write_to_device
++			   && fuzzy_tree_verify_link(ndx, &st, file)
++			   && tree_attrs_match(tree_basis, file, &st);
++
+ 		/* recv file data */
+-		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file, inplace || one_inplace);
++		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file,
++				       inplace || one_inplace || cloned_basis);
++		verify_link = 0;
++		tree_linked = 0;
++		if (verified_same) {
++			verified_same = 0;
++			if (link_tree_basis(tree_basis, fname, &st))
++				tree_linked = 1;
++			else if (fill_from_basis(fd2, fd1, st.st_size, fnametmp) < 0)
++				recv_ok = 0;
++			if (INFO_GTE(COPY, 1)) {
++				rprintf(FINFO, "verified tree basis: %s => %s (%s)\n",
++					tree_basis, fname, tree_linked ? "link" : "copy");
++			}
++		}
+ 
+ 		if (write_to_device) {
+ 			file->mode = write_devices_saved_mode;
+@@ -1359,7 +1543,13 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 			exit_cleanup(RERR_FILEIO);
+ 		}
+ 
+-		if ((recv_ok && (!delay_updates || !partialptr)) || inplace) {
++		if (tree_linked) {
++			/* The basis now has the new name: drop the unused
++			 * temporary file. */
++			do_unlink_at(fnametmp);
++			if (atimes_ndx)
++				set_file_attrs(fname, file, NULL, NULL, 0);
++		} else if ((recv_ok && (!delay_updates || !partialptr)) || inplace) {
+ 			if (partialptr == fname)
+ 				partialptr = NULL;
+ 			if (!finish_transfer(fname, fnametmp, fnamecmp, partialptr, file, recv_ok, 1))
+diff --git a/rsync.1.md b/rsync.1.md
+index b379e01d..a10c38c8 100644
+--- a/rsync.1.md
++++ b/rsync.1.md
+@@ -638,6 +638,7 @@ has its own detailed description later in this manpage.
+ --modify-window=NUM, -@  set the accuracy for mod-time comparisons
+ --temp-dir=DIR, -T       create temporary files in directory DIR
+ --fuzzy, -y              find similar file for basis if no dest file
++--fuzzy-tree             find a basis anywhere in the dest tree
+ --compare-dest=DIR       also compare destination files relative to DIR
+ --copy-dest=DIR          ... and include copies of unchanged files
+ --link-dest=DIR          hardlink to files in DIR when unchanged
+@@ -3023,6 +3024,100 @@ sign) if you want the local shell to expand it.
+     potential fuzzy-match files, so either use [`--delete-after`](#opt) or
+     specify some filename exclusions if you need to prevent this.
+ 
++    See also [`--fuzzy-tree`](#opt), which covers the same cases and also
++    finds files that were moved to other directories.
++
++0.  `--fuzzy-tree`
++
++    This option tells rsync to look anywhere in the destination tree for a
++    basis for a missing destination file, so that renamed, moved and copied
++    files and directories (whether or not they were also changed) are not
++    sent again.  The candidates are extraneous files (files in the
++    destination that are not part of the transfer) and files of the transfer
++    that are already up to date, which this run leaves alone.  The tree is
++    only scanned when at least one regular file is missing.
++
++    A file with identical content is created locally, without sending its
++    data.  Identical means an equal whole-file checksum with
++    [`--checksum`](#opt) (`-c`), and otherwise the same size and the same
++    modified time down to the nanosecond, provided that this pairs the files
++    unambiguously (files that were given one timestamp together are matched
++    by name and place, or else verified).  A modified time in whole seconds
++    (as left by many archive tools, by some filesystems, or by a peer using a
++    protocol older than 31) is not enough: use `-c` for such files, or let
++    them be matched as a delta basis as described below.  An extraneous file
++    is hard-linked to the new name when a [`--delete`](#opt) option is given
++    and its attributes already match, so a moved file costs no data writes
++    at all; otherwise (and always with [`--inplace`](#opt), which would later
++    write through the shared inode) a copy is made, using a reflink clone
++    where the filesystem supports one.
++
++    Other files are used as a delta basis.  A local copy, which sends whole
++    files by default, only does so where the basis can be reflink-cloned
++    (see below), or where it can be verified and linked (see below);
++    [`--no-whole-file`](#opt) uses them always and [`--whole-file`](#opt)
++    never.  They are found, in this
++    order: by the same name (ignoring case) anywhere, preferring the
++    candidate whose path has the most trailing directories in common; by a
++    similar name in the file's own directory (at any size, as
++    [`--fuzzy`](#opt) does, preferring the same extension, and failing that a
++    file of the same size and modified time); then, for files of at least
++    8 KiB, by a similar name with the same extension in the directory that
++    already-matched files of the same new directory came from (or a file
++    there of the same size and modified time), and by a
++    similar name with the same extension and a similar size anywhere; and
++    for files of at least 32 MiB, by the same extension and nearly the same
++    size.  Names are compared without their extensions and ignoring case,
++    and are similar when their longest common part covers most of the
++    shorter name, so "unreported.txt" matches "Reported-20261201.txt".
++
++    A basis is only ever read: the new file is written to a temporary file
++    as usual, which starts as a reflink clone of its basis where the
++    filesystem supports this, so that only the changed blocks are written.  The same cloning is used for
++    every delta update while this option is active, including an update of a
++    file under its own name, and a file that [`--inplace`](#opt) creates.
++
++    Where a basis cannot be cloned, a basis with the same size and the same
++    modified time (to the second) that would be hard-linked if it were
++    identical (an extraneous file, a [`--delete`](#opt) option, matching
++    attributes, and no [`--inplace`](#opt), [`--delay-updates`](#opt) or
++    [`--sparse`](#opt)) is verified instead: nothing is written while every
++    block matches at its own offset, and if the whole file and its checksum
++    match, the basis is hard-linked to the new name.  This costs a read of
++    both files and the block checksums on the wire, and saves rewriting the
++    data.  A local copy verifies such files too.
++
++    How much is gained depends on the destination filesystem.  With hard
++    links and nanosecond timestamps (ext4, or NFS exported from such a
++    filesystem), moved and copied files are reused without sending their
++    data (with a [`--delete`](#opt) option, also those with whole-second or
++    shared timestamps, which are verified as above), and delta bases save
++    network transfer, but changed files are still written in full (so a
++    local copy keeps sending them whole).  With
++    reflinks as well (Btrfs, XFS, ZFS with block cloning, or NFS 4.2
++    exported from one of these), only changed blocks are written, also by a
++    local copy.  Filesystems without hard links or with coarse timestamps
++    (exFAT, FAT, most SMB shares) gain little: [`--checksum`](#opt) is then
++    needed to recognize identical files.
++
++    Old files are never modified, so other hard links to them and their
++    backups keep their content.  A basis that is to be deleted by
++    [`--delete-before`](#opt) or [`--delete-during`](#opt) (or a directory
++    holding one) is removed at the end of the transfer instead.  Daemon
++    exclude rules are honored, and a daemon only creates a file from an
++    identical one when [`--checksum`](#opt) confirms it.
++
++    This option covers what [`--fuzzy`](#opt) does, so use one or the
++    other.  If both are given, `--fuzzy` is only tried for files that
++    `--fuzzy-tree` found no basis for; with `-yy` it still searches the
++    [`--compare-dest`](#opt), [`--copy-dest`](#opt) or [`--link-dest`](#opt)
++    directories, which `--fuzzy-tree` does not.
++
++    Incremental recursion is disabled, since the whole file list is needed to
++    choose a basis.  This option cannot be used with [`--append`](#opt),
++    [`--read-batch`](#opt) or [`--write-batch`](#opt).  A remote receiver
++    must support this option.
++
+ 0.  `--compare-dest=DIR`
+ 
+     This option instructs rsync to use _DIR_ on the destination machine as an
+diff --git a/rsync.h b/rsync.h
+index f1cf0ed7..df56aeb7 100644
+--- a/rsync.h
++++ b/rsync.h
+@@ -333,6 +333,10 @@ enum filetype {
+ 
+ #define DEL_MAKE_ROOM (DEL_FOR_FILE|DEL_FOR_DIR|DEL_FOR_SYMLINK|DEL_FOR_DEVICE|DEL_FOR_SPECIAL)
+ 
++/* Kinds of --fuzzy-tree basis (see fuzzytree.c). */
++#define FT_KIND_EXACT 1 /* identical content: link or copy locally */
++#define FT_KIND_DELTA 2 /* read-only delta basis */
++
+ enum delret {
+ 	DR_SUCCESS = 0, DR_FAILURE, DR_AT_LIMIT, DR_NOT_EMPTY
+ };
+diff --git a/syscall.c b/syscall.c
+index 437ba5fb..bd96c3fc 100644
+--- a/syscall.c
++++ b/syscall.c
+@@ -2900,6 +2900,26 @@ int do_lstat_at(const char *path, STRUCT_STAT *st)
+ #endif
+ }
+ 
++/* Make dest_fd share the data of src_fd (a reflink clone).  Nothing is
++ * written: the filesystem shares the extents copy-on-write.  Returns 0 on
++ * success, or -1 (errno set) if the filesystem or platform cannot do it. */
++int do_clone_fd(int dest_fd, int src_fd)
++{
++#if defined __linux__ && defined HAVE_SYS_IOCTL_H
++#ifndef FICLONE
++#define FICLONE _IOW(0x94, 9, int)
++#endif
++	/* No dry_run shortcut: callers rely on the data being there. */
++	RETURN_ERROR_IF_RO_OR_LO;
++	return ioctl(dest_fd, FICLONE, src_fd);
++#else
++	(void)dest_fd;
++	(void)src_fd;
++	errno = EOPNOTSUPP;
++	return -1;
++#endif
++}
++
+ int do_fstat(int fd, STRUCT_STAT *st)
+ {
+ #ifdef USE_STAT64_FUNCS
+diff --git a/t_stub.c b/t_stub.c
+index 20427293..e04cf489 100644
+--- a/t_stub.c
++++ b/t_stub.c
+@@ -23,6 +23,7 @@
+ 
+ int do_fsync = 0;
+ int inplace = 0;
++int fuzzy_tree = 0;
+ int am_daemon = 0;
+ int am_chrooted = 0;
+ int insecure_links = 0;
+@@ -133,3 +134,11 @@ filter_rule_list daemon_filter_list;
+ {
+ 	return cst ? 0 : 0;
+ }
++
++ void reset_block_tracker(void)
++{
++}
++
++ void track_block_touches(UNUSED(int f), UNUSED(OFF_T offset), UNUSED(int32 len))
++{
++}
+diff --git a/testsuite/tests/transfer/fuzzy-tree.py b/testsuite/tests/transfer/fuzzy-tree.py
+new file mode 100644
+index 00000000..b006c94d
+--- /dev/null
++++ b/testsuite/tests/transfer/fuzzy-tree.py
+@@ -0,0 +1,437 @@
++#!/usr/bin/env python3
++# Test --fuzzy-tree: a missing file may be created from a file found anywhere
++# in the destination tree.
++#
++#  - an identical file (same checksum with -c, else same size and mtime down
++#    to non-zero nanoseconds) is copied, or hard-linked with --delete,
++#    locally with no data transfer;
++#  - a moved-and-edited file is used as a read-only delta basis;
++#  - an old file, any other link to it, and any backup of it is never
++#    modified, whatever the delete mode, and without --delete nothing in the
++#    destination is touched (not even permissions);
++#  - a basis survives --delete-before/--delete-during until it has been used.
++
++import errno
++import fcntl
++import os
++import random
++import re
++import shutil
++import stat
++
++from harness import metadata
++from harness.environment import SCRATCHDIR
++from harness.filesystem import makepath, rmtree
++from harness.results import test_fail
++from harness.rsync import forced_protocol, run_rsync
++
++metadata(transports={'pipe'}, min_peer='4.0.0', mutates={'filesystem', 'process'},
++         tags={'transfer'})
++
++SRC = SCRATCHDIR / 'ft-src'
++DST = SCRATCHDIR / 'ft-dst'
++SIZE = 256 * 1024
++OLD_MTIME = 1_600_000_000
++NSEC = 123_456_789
++
++PROTO = forced_protocol()
++TOUCHED_STATS = PROTO is None or PROTO >= 33
++# Modified-time nanoseconds are only sent with protocol 31 and later; with an
++# older protocol, identical files are only recognised with --checksum.
++EXACT = () if PROTO is None or PROTO >= 31 else ('--checksum',)
++
++
++def data(seed, size=SIZE):
++    out = bytearray()
++    x = seed * 2654435761 & 0xFFFFFFFF
++    while len(out) < size:
++        x = (x * 1103515245 + 12345) & 0xFFFFFFFF
++        out += x.to_bytes(4, 'little')
++    return bytes(out[:size])
++
++
++def write(path, content, mtime=OLD_MTIME, nsec=NSEC):
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_bytes(content)
++    ns = mtime * 1_000_000_000 + nsec
++    os.utime(path, ns=(ns, ns))
++
++
++# The size tier only considers files of at least 32 MiB (FT_MIN_SIZE_TIER);
++# the directory and similar tiers files of at least 8 KiB (FT_MIN_NAME_SIZE).
++BIG = 33 * 1024 * 1024
++
++
++def big(seed, size=BIG):
++    return random.Random(seed).getrandbits(8 * size).to_bytes(size, 'little')
++
++
++def edited(content, at=None, patch=b'EDITED-EDITED'):
++    at = len(content) // 2 if at is None else at
++    return content[:at] + patch + content[at + len(patch):]
++
++
++def fresh():
++    for d in (SRC, DST):
++        if d.exists():
++            for root, dirs, _ in os.walk(d):
++                for name in dirs:
++                    os.chmod(os.path.join(root, name), 0o755)
++        rmtree(d)
++    makepath(SRC, DST)
++
++
++def rsync(*opts, check=True):
++    proc = run_rsync('-a', '--fuzzy-tree', '--info=copy1', '--stats', '-i', *opts,
++                     f'{SRC}/', f'{DST}/', check=check, capture_output=True)
++    return proc
++
++
++def literal(proc):
++    m = re.search(r'Literal data:\s*([\d,]+)', proc.stdout)
++    if not m:
++        test_fail(f'no --stats output:\n{proc.stdout}{proc.stderr}')
++    return int(m.group(1).replace(',', ''))
++
++
++def touched(proc):
++    m = re.search(r'4 KiB logical blocks touched:\s*([\d,]+)', proc.stdout)
++    return int(m.group(1).replace(',', '')) if m else None
++
++
++def expect(cond, msg, proc=None):
++    if not cond:
++        extra = f'\n--- stdout:\n{proc.stdout}--- stderr:\n{proc.stderr}' if proc else ''
++        test_fail(msg + extra)
++
++
++def same(a, b):
++    return a.read_bytes() == b.read_bytes()
++
++
++# 1. A renamed directory, no --delete: identical files are copied locally,
++#    nothing is sent and the old tree is left alone.
++fresh()
++for i, name in enumerate(('alpha.iso', 'beta.img', 'gamma.tar')):
++    write(SRC / 'newroot/l1/l2' / name, data(i))
++    write(DST / 'oldroot/l1/l2' / name, data(i))
++p = rsync(*EXACT)
++expect(p.stdout.count('found tree basis:') == 3, '1: tree bases not reported', p)
++expect('(copy)' in p.stdout and literal(p) == 0, '1: identical files were not copied locally', p)
++for name in ('alpha.iso', 'beta.img', 'gamma.tar'):
++    expect(same(SRC / 'newroot/l1/l2' / name, DST / 'newroot/l1/l2' / name), f'1: {name} differs')
++    expect((DST / 'oldroot/l1/l2' / name).read_bytes() == data(('alpha.iso', 'beta.img', 'gamma.tar').index(name)),
++           f'1: old {name} changed')
++
++# 2. Same with --delete: hard-linked (a rename in effect), old names removed.
++fresh()
++write(SRC / 'new/disk.img', data(1))
++write(DST / 'old/disk.img', data(1))
++ino = (DST / 'old/disk.img').stat().st_ino
++p = rsync('--delete', *EXACT)
++expect('(link)' in p.stdout and literal(p) == 0, '2: identical file was not linked', p)
++expect((DST / 'new/disk.img').stat().st_ino == ino, '2: new file is not the old inode', p)
++expect(not (DST / 'old').exists(), '2: old directory was not deleted', p)
++if TOUCHED_STATS:
++    expect(touched(p) == 0, '2: data blocks were written for a link', p)
++
++# 3. Moved and edited (different mtime): a read-only delta basis.
++for delete in ((), ('--delete',), ('--delete-before',), ('--delete-delay',), ('--delete-after',)):
++    fresh()
++    write(DST / 'a-old/report.dat', data(2))
++    write(SRC / 'z-new/report.dat', edited(data(2)), mtime=OLD_MTIME + 99)
++    p = rsync('--no-whole-file', *delete)
++    expect('(delta)' in p.stdout, f'3{delete}: no delta basis', p)
++    expect(literal(p) < SIZE // 4, f'3{delete}: delta basis was not used', p)
++    expect(same(SRC / 'z-new/report.dat', DST / 'z-new/report.dat'), f'3{delete}: content differs', p)
++    if delete:
++        expect(not (DST / 'a-old').exists(), f'3{delete}: old file was not deleted', p)
++    else:
++        expect((DST / 'a-old/report.dat').read_bytes() == data(2), '3: old file changed', p)
++
++# 4. Renamed (and edited) large files: name similarity ignores case and
++#    tolerates added or removed prefixes and suffixes; failing that, a file
++#    of the same extension and nearly the same size is used.
++for old, new in (('isos/linux-distro-1.0.iso', 'isos/linux-distro-latest.iso'),
++                 ('docs/unreported.txt', 'docs/Reported-20261201.txt'),
++                 ('vm/disk.img', 'other/clone-of-vm.img')):
++    fresh()
++    content = big(3)
++    write(DST / old, content)
++    write(SRC / new, edited(content), mtime=OLD_MTIME + 5)
++    p = rsync('--no-whole-file', '--delete')
++    expect(f'{old} => {new} (delta)' in p.stdout, f'4: {old} not used as a basis for {new}', p)
++    expect(literal(p) < BIG // 100, f'4: delta basis was not used for {new}', p)
++
++# 4b. A renamed directory of small edited files: the same names count,
++#     unrelated names do not.
++fresh()
++for i in range(5):
++    write(DST / f'proj-old/src/mod{i}.c', data(90 + i, 20000))
++    write(SRC / f'proj-new/src/mod{i}.c', edited(data(90 + i, 20000), at=100), mtime=OLD_MTIME + 3)
++write(DST / 'proj-old/src/unrelated.c', data(99, 20000))
++write(SRC / 'proj-new/src/renamed.c', edited(data(99, 20000), at=100), mtime=OLD_MTIME + 3)
++p = rsync('--no-whole-file', '--delete')
++expect(p.stdout.count('(delta)') == 5, '4b: same-named small files not used as bases', p)
++expect('unrelated.c =>' not in p.stdout, '4b: a small file was matched by a similar name', p)
++
++# 4e. In the file's own directory, at any size (what --fuzzy does): a
++#     similar name, then another extension, then the same size and second.
++fresh()
++write(DST / 'docs/notes-v1.txt', data(100, 3000))
++write(SRC / 'docs/notes-v2.txt', edited(data(100, 3000), at=10), mtime=OLD_MTIME + 1)
++write(DST / 'docs/readme.txt', data(101, 3000))
++write(SRC / 'docs/readme.md', edited(data(101, 3000), at=10), mtime=OLD_MTIME + 1)
++write(DST / 'docs/a1b2c3.bin', data(102, 3000), nsec=0)
++write(SRC / 'docs/zz-unrelated.bin', edited(data(102, 3000), at=10), nsec=0)
++p = rsync('--no-whole-file')
++for old, new in (('notes-v1.txt', 'notes-v2.txt'), ('readme.txt', 'readme.md'),
++                 ('a1b2c3.bin', 'zz-unrelated.bin')):
++    expect(f'docs/{old} => docs/{new} (delta)' in p.stdout, f'4e: {old} not used for {new}', p)
++    expect(same(SRC / 'docs' / new, DST / 'docs' / new), f'4e: {new} differs', p)
++
++# 4f. Across directories, the similar tier serves files from 8 KiB up.
++fresh()
++write(DST / 'a/report-2025.dat', data(103, 16000))
++write(SRC / 'b/c/Report-2026.dat', edited(data(103, 16000), at=10), mtime=OLD_MTIME + 1)
++write(DST / 'a/memo-2025.dat', data(104, 4000))
++write(SRC / 'b/c/memo-2026.dat', edited(data(104, 4000), at=10), mtime=OLD_MTIME + 1)
++p = rsync('--no-whole-file')
++expect('a/report-2025.dat => b/c/Report-2026.dat (delta)' in p.stdout, '4f: 16 KB file not matched', p)
++expect('memo-2026.dat (delta)' not in p.stdout, '4f: a file under 8 KiB was matched across directories', p)
++
++# 4c. A file of the transfer that is already up to date is a basis for a
++#     copy of it elsewhere (and is itself left alone); an identical one is
++#     copied, never hard-linked to the file that stays.
++fresh()
++content = big(4)
++write(SRC / 'vm/disk.img', content)
++write(DST / 'vm/disk.img', content)
++write(SRC / 'backup/disk-copy.img', edited(content), mtime=OLD_MTIME + 9)
++write(SRC / 'dup/disk.img', content)
++p = rsync('--no-whole-file', '--delete', *EXACT)
++expect('vm/disk.img => backup/disk-copy.img (delta)' in p.stdout, '4c: up-to-date file not used', p)
++expect('vm/disk.img => dup/disk.img (copy)' in p.stdout, '4c: duplicate not copied locally', p)
++expect(literal(p) < BIG // 100, '4c: data was sent', p)
++expect((DST / 'vm/disk.img').stat().st_nlink == 1 and (DST / 'vm/disk.img').read_bytes() == content,
++       '4c: the up-to-date file was linked or changed', p)
++
++# 4d. With --inplace, an identical file is copied, not hard-linked: a later
++#     --inplace update would otherwise write through the shared inode.
++fresh()
++write(SRC / 'new/disk.img', data(5))
++write(DST / 'old/disk.img', data(5))
++p = rsync('--inplace', '--delete', *EXACT)
++expect('(copy)' in p.stdout and '(link)' not in p.stdout, '4d: linked under --inplace', p)
++
++# 5. Other links to the old inode and backups must keep the old content.
++for opts in (('--delete',), ('--delete-before',), ('--delete', '--backup',
++             f'--backup-dir={SCRATCHDIR}/bak'), ('--delete-before', '--backup'),
++             ('--delete', '--max-delete=0')):
++    fresh()
++    rmtree(SCRATCHDIR / 'bak')
++    rmtree(SCRATCHDIR / 'snap')
++    write(DST / 'old/r.dat', data(4))
++    write(SRC / 'new/r.dat', edited(data(4)), mtime=OLD_MTIME + 7)
++    shutil.copytree(DST, SCRATCHDIR / 'snap', copy_function=os.link)
++    p = rsync('--no-whole-file', *opts, check=False)
++    expect(p.returncode in (0, 25), f'5{opts}: rsync failed', p)
++    expect(same(SRC / 'new/r.dat', DST / 'new/r.dat'), f'5{opts}: content differs', p)
++    expect((SCRATCHDIR / 'snap/old/r.dat').read_bytes() == data(4),
++           f'5{opts}: another hard link to the old file was modified', p)
++    for kept in (DST / 'old/r.dat', DST / 'old/r.dat~', SCRATCHDIR / 'bak/old/r.dat'):
++        if kept.exists():
++            expect(kept.read_bytes() == data(4), f'5{opts}: {kept} was modified', p)
++
++# 6. --checksum with candidates in a directory that is also in the transfer
++#    (regression: the checksum used to overwrite neighbouring entries).
++fresh()
++write(SRC / 'keep/k', b'k')
++write(DST / 'keep/k', b'k')
++for i in range(1, 9):
++    write(SRC / f'new/file{i}.dat', data(10 + i, SIZE + i))
++    write(DST / f'keep/old-name-{i}.dat', data(10 + i, SIZE + i), mtime=OLD_MTIME + i)
++p = rsync('--checksum', '--delete')
++expect(literal(p) == 0, '6: checksum matches were not used', p)
++expect(sorted(os.listdir(DST / 'keep')) == ['k'], '6: extraneous files were not all deleted', p)
++expect('delete_item' not in p.stderr and '\\#' not in p.stdout, '6: corrupted names', p)
++
++# 7. A whole-second mtime is never enough to adopt content unverified, even
++#    with the same name and size (and --size-only does not weaken this).
++for opts in ((), ('--size-only',)):
++    for new_name in ('payload.bin', 'other.bin'):
++        fresh()
++        write(DST / 'old/payload.bin', data(20), nsec=0)
++        write(SRC / f'new/{new_name}', data(21), nsec=0)
++        p = rsync(*opts)
++        expect(same(SRC / f'new/{new_name}', DST / f'new/{new_name}'),
++               f'7{opts}{new_name}: unrelated file adopted', p)
++
++# 7b. Files stamped with one time (touch -r, cp -p of a batch) share size and
++#     nanoseconds: they are only paired without -c when the pairing is
++#     unambiguous (same name in the same relative place), else verified.
++fresh()
++for i, (new, old) in enumerate((('a-latest.iso', 'a-1.0.iso'), ('b-latest.iso', 'b-1.0.iso'),
++                                ('c-latest.iso', 'c-1.0.iso'))):
++    write(SRC / f'n/{new}', data(70 + i))
++    write(DST / f'o/{old}', data(70 + i))
++    for d in ('d1', 'd2', 'd3'):
++        write(SRC / f'new/{d}/same.dat', data(80 + i * 3 + int(d[1])))
++        write(DST / f'old/{d}/same.dat', data(80 + i * 3 + int(d[1])))
++p = rsync('--no-whole-file', '--delete')
++for f in ('n/a-latest.iso', 'n/b-latest.iso', 'n/c-latest.iso',
++          'new/d1/same.dat', 'new/d2/same.dat', 'new/d3/same.dat'):
++    expect(same(SRC / f, DST / f), f'7b: {f} paired with the wrong file', p)
++if not EXACT:
++    expect(len(re.findall(r'^found tree basis: .*\(link\)$', p.stdout, re.M)) == 3,
++           '7b: unambiguous pairs were not linked', p)
++
++# 8. Without --delete nothing in the destination is changed, not even modes.
++fresh()
++write(SRC / 'new/f.bin', data(30))
++write(DST / 'old/f.bin', data(30))
++write(DST / 'ro-dir/sub/x', b'x')
++write(DST / 'ro-file', b'z')
++os.chmod(DST / 'ro-file', 0o444)
++os.chmod(DST / 'ro-dir/sub', 0o555)
++os.chmod(DST / 'ro-dir', 0o555)
++p = rsync()
++expect(stat.S_IMODE((DST / 'ro-file').stat().st_mode) == 0o444, '8: file mode changed', p)
++expect(stat.S_IMODE((DST / 'ro-dir').stat().st_mode) == 0o555, '8: dir mode changed', p)
++expect(stat.S_IMODE((DST / 'ro-dir/sub').stat().st_mode) == 0o555, '8: subdir mode changed', p)
++
++# 9. A destination symlink where the source has a directory: nothing is
++#    created through it.
++fresh()
++outside = SCRATCHDIR / 'outside'
++rmtree(outside)
++outside.mkdir()
++write(SRC / 'b/deep/payload.bin', data(40))
++write(DST / 'old/payload.bin', data(40))
++os.symlink(outside, DST / 'b')
++p = rsync()
++expect(os.listdir(outside) == [], '9: something was created outside the destination', p)
++expect(same(SRC / 'b/deep/payload.bin', DST / 'b/deep/payload.bin'), '9: content differs', p)
++
++# 10. --dry-run creates nothing; the option is not used without the flag.
++fresh()
++write(SRC / 'new/a.dat', data(50))
++write(DST / 'old/a.dat', data(50))
++p = rsync('--dry-run', '--delete', *EXACT)
++expect('found tree basis' in p.stdout and not (DST / 'new').exists() and (DST / 'old/a.dat').exists(),
++       '10: --dry-run changed the destination', p)
++p = run_rsync('-a', '--info=copy1', f'{SRC}/', f'{DST}/', capture_output=True)
++expect('found tree basis' not in p.stdout, '10: tree basis without --fuzzy-tree', p)
++
++# 11. Option conflicts.
++for bad in (('--append',), (f'--write-batch={SCRATCHDIR}/batch',)):
++    p = run_rsync('-a', '--fuzzy-tree', *bad, f'{SRC}/', f'{DST}/', check=False, capture_output=True)
++    expect(p.returncode != 0 and 'fuzzy-tree' in p.stderr, f'11: {bad[0]} was not rejected', p)
++
++# 12. Reflink cloning, where the scratch filesystem supports it: a delta
++#     update only writes the blocks that changed.
++FICLONE = 0x40049409
++probe_a, probe_b = SCRATCHDIR / 'clone-a', SCRATCHDIR / 'clone-b'
++probe_a.write_bytes(data(60, 8192))
++can_clone = False
++with open(probe_a, 'rb') as a, open(probe_b, 'wb') as b:
++    try:
++        fcntl.ioctl(b.fileno(), FICLONE, a.fileno())
++        can_clone = True
++    except OSError as e:
++        if e.errno not in (errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOTTY, errno.EBADF):
++            raise
++if can_clone and TOUCHED_STATS:
++    size = 4 * 1024 * 1024
++    for opts in ((), ('--inplace',)):
++        fresh()
++        write(DST / 'same-name.bin', data(61, size))
++        write(SRC / 'same-name.bin', edited(data(61, size), at=12345), mtime=OLD_MTIME + 1)
++        write(DST / 'old/moved.bin', data(62, size))
++        write(SRC / 'new/moved.bin', edited(data(62, size), at=54321), mtime=OLD_MTIME + 1)
++        p = rsync('--no-whole-file', '--delete', *opts)
++        expect(same(SRC / 'same-name.bin', DST / 'same-name.bin')
++               and same(SRC / 'new/moved.bin', DST / 'new/moved.bin'), f'12{opts}: content differs', p)
++        # With --inplace, the same-named file is updated in place as usual
++        # (only changed blocks); the new file starts as a clone.
++        expect(touched(p) < (2 * size // 4096) // 10, f'12{opts}: a cloned basis was rewritten', p)
++    print('reflink cloning verified')
++else:
++    print('reflink cloning not available on the scratch filesystem; skipped that part')
++
++# 13. A local copy defaults to --whole-file.  It still uses delta bases (and
++#     delta updates of same-named files) where they can be cloned, and
++#     otherwise says why it does not; an explicit -W is obeyed.
++fresh()
++write(DST / 'old/linux-1.0.iso', data(110))
++write(SRC / 'new/linux-latest.iso', edited(data(110)), mtime=OLD_MTIME + 1)
++write(DST / 'same.img', data(111))
++write(SRC / 'same.img', edited(data(111), at=100), mtime=OLD_MTIME + 1)
++p = rsync('--info=misc1')
++expect(same(SRC / 'new/linux-latest.iso', DST / 'new/linux-latest.iso')
++       and same(SRC / 'same.img', DST / 'same.img'), '13: content differs', p)
++if can_clone:
++    expect('(delta)' in p.stdout and literal(p) < SIZE // 4, '13: no delta where reflinks work', p)
++    if TOUCHED_STATS:
++        expect(touched(p) < (2 * SIZE // 4096) // 4, '13: delta updates were not cloned', p)
++else:
++    expect('(delta)' not in p.stdout and 'without an identical match' in p.stdout,
++           '13: no notice about unused delta bases', p)
++fresh()
++write(DST / 'old/linux-1.0.iso', data(110))
++write(SRC / 'new/linux-latest.iso', edited(data(110)), mtime=OLD_MTIME + 1)
++p = rsync('-W', '--info=misc1')
++expect('(delta)' not in p.stdout and 'without an identical match' not in p.stdout,
++       '13: an explicit --whole-file was not obeyed quietly', p)
++
++# 14. A delta basis with the same size and mtime second (a whole-second
++#     mtime, or a timestamp shared with other files) that a --delete option
++#     removes is verified block by block and hard-linked if it holds the
++#     same data: nothing is written.  A local copy does this too, without
++#     reflinks.  A basis that differs is written out as usual.
++def nlink(path):
++    return os.lstat(path).st_nlink
++
++
++for opts in ((), ('--no-whole-file',)):
++    fresh()
++    for i, name in enumerate(('a.bin', 'b.bin', 'c.bin')):
++        write(SRC / f'new/{name}', data(120 + i), nsec=0)
++    write(DST / 'old/a.bin', data(120), nsec=0)                      # same data
++    write(DST / 'old/b-renamed.bin', data(121), nsec=0)              # renamed too
++    write(DST / 'old/c.bin', edited(data(122), at=200000), nsec=0)   # differs
++    p = rsync('--delete', *opts)
++    for name in ('a.bin', 'b.bin', 'c.bin'):
++        expect(same(SRC / f'new/{name}', DST / f'new/{name}'), f'14{opts}: {name} differs', p)
++        expect(nlink(DST / f'new/{name}') == 1, f'14{opts}: {name} still shares its inode', p)
++    expect(not (DST / 'old').exists(), f'14{opts}: old names were not deleted', p)
++    if can_clone:
++        continue    # a basis that can be cloned is cloned instead (section 12)
++    for name in ('a.bin', 'b.bin'):
++        expect(re.search(rf'^verified tree basis: .* => new/{name} \(link\)$', p.stdout, re.M),
++               f'14{opts}: {name} was not verified and linked', p)
++    expect(not re.search(r'^verified tree basis: .* => new/c\.bin', p.stdout, re.M),
++           f'14{opts}: a different basis was linked', p)
++    if TOUCHED_STATS:
++        expect(touched(p) == SIZE // 4096, f'14{opts}: verified files were written', p)
++
++# Without --delete the old name stays, so a local copy sends the file whole.
++fresh()
++write(SRC / 'new/a.bin', data(120), nsec=0)
++write(DST / 'old/a.bin', data(120), nsec=0)
++p = rsync()
++expect(same(SRC / 'new/a.bin', DST / 'new/a.bin') and (DST / 'old/a.bin').exists(),
++       '14: no-delete copy is wrong', p)
++expect('verified tree basis' not in p.stdout and nlink(DST / 'new/a.bin') == 1,
++       '14: a basis that stays was linked', p)
++
++# The generator's local copies are counted with the receiver's writes.
++if TOUCHED_STATS and not can_clone:
++    fresh()
++    write(SRC / 'new/a.bin', data(130))
++    write(DST / 'old/a.bin', data(130))
++    p = rsync(*EXACT)
++    expect('(copy)' in p.stdout and touched(p) == SIZE // 4096,
++           '14: a local copy was not counted', p)
++
++print('fuzzy-tree: links, copies, delta bases, deferral and safety verified')
+diff --git a/util1.c b/util1.c
+index 9a5580f5..03e7315f 100644
+--- a/util1.c
++++ b/util1.c
+@@ -29,6 +29,7 @@
+ #endif
+ 
+ extern int dry_run;
++extern int fuzzy_tree;
+ extern int module_id;
+ extern int do_fsync;
+ extern int protect_args;
+@@ -552,6 +553,11 @@ int copy_file_from_fd(const char *source, int ifd, const char *dest, int tmpfile
+ 		}
+ 	}
+ 
++	/* With --fuzzy-tree, share the data instead of copying it where the
++	 * filesystem supports reflinks (this writes no data blocks). */
++	if (fuzzy_tree && max_len < 0 && do_clone_fd(ofd, ifd) == 0)
++		goto copied;
++
+ #ifdef SUPPORT_PREALLOCATION
+ 	if (preallocate_files) {
+ 		STRUCT_STAT srcst;
+@@ -572,6 +578,8 @@ int copy_file_from_fd(const char *source, int ifd, const char *dest, int tmpfile
+ 	}
+ #endif
+ 
++	if (fuzzy_tree)
++		reset_block_tracker();
+ 	while (max_len < 0 || offset < max_len) {
+ 		size_t wanted = sizeof buf;
+ 		if (max_len >= 0 && max_len - offset < (OFF_T)wanted)
+@@ -579,6 +587,10 @@ int copy_file_from_fd(const char *source, int ifd, const char *dest, int tmpfile
+ 		len = safe_read(ifd, buf, (int)wanted);
+ 		if (len <= 0)
+ 			break;
++		/* --fuzzy-tree copies files the receiver never sees: count
++		 * them with the receiver's writes. */
++		if (fuzzy_tree)
++			track_block_touches(ofd, offset, len);
+ 		if (full_write(ofd, buf, len) < 0) {
+ 			int save_errno = errno;
+ 			rsyserr(FERROR_XFER, errno, "write %s", full_fname(dest));
+@@ -620,6 +632,7 @@ int copy_file_from_fd(const char *source, int ifd, const char *dest, int tmpfile
+ #endif
+ 	}
+ 
++  copied:
+ #ifdef SUPPORT_XATTRS
+ 	/* Read the source xattrs through the held source fd (ifd) and set them
+ 	 * through ofd while both are still held, so a parent-symlink race can't
+-- 
+2.43.0
+

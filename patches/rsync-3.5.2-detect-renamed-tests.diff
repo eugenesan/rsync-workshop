@@ -1,0 +1,219 @@
+diff --git a/testsuite/detect-renamed-lax_test.py b/testsuite/detect-renamed-lax_test.py
+new file mode 100644
+index 0000000..bd9c17e
+--- /dev/null
++++ b/testsuite/detect-renamed-lax_test.py
+@@ -0,0 +1,91 @@
++#!/usr/bin/env python3
++"""Tests for --detect-renamed-lax and --detect-moved.
++
++These experimental variants adopt a matching destination file without
++verifying its contents against the source.  --detect-renamed-lax accepts any
++same-size/same-mtime file; --detect-moved additionally requires the basename
++to match.  The tests below pin down those deliberately different semantics so
++that a future change cannot silently blur them.
++"""
++
++import re
++import shutil
++
++from rsyncfns import (
++    SCRATCHDIR, assert_same, make_data_file, makepath, rmtree, run_rsync,
++    test_fail,
++)
++
++SRC = SCRATCHDIR / 'detect-renamed-lax-src'
++DST = SCRATCHDIR / 'detect-renamed-lax-dst'
++SIZE = 200_000
++
++
++def literal_bytes(out):
++    m = re.search(r'Literal data:\s*([\d,]+)', out)
++    if not m:
++        test_fail(f"could not parse --stats output:\n{out}")
++    return int(m.group(1).replace(',', ''))
++
++
++def setup(name, old):
++    rmtree(SRC)
++    rmtree(DST)
++    makepath(SRC, DST)
++    make_data_file(SRC / name, SIZE)
++    # Same size and mtime, but different data: a coincidental quick-check
++    # match rather than a genuine rename.
++    (DST / old).write_bytes(b'X' * SIZE)
++    shutil.copystat(SRC / name, DST / old)
++
++
++def run(*opts):
++    return run_rsync('-a', '--no-whole-file', *opts, '--stats', '-vv',
++                     f'{SRC}/', f'{DST}/', capture_output=True)
++
++
++# 1. --detect-renamed-lax accepts a different-basename, coincidentally
++#    matching file and adopts its data without transferring any literal bytes.
++setup('new.dat', 'old.dat')
++proc = run('--detect-renamed-lax')
++if 'found renamed: old.dat => new.dat' not in proc.stdout:
++    test_fail(f"lax mode did not report a rename:\n{proc.stdout}")
++if literal_bytes(proc.stdout) != 0:
++    test_fail(f"lax mode did not adopt the basis:\n{proc.stdout}")
++if (DST / 'new.dat').read_bytes() != b'X' * SIZE:
++    test_fail('lax mode did not adopt the staged basis contents')
++
++# 2. --detect-moved refuses that same match because the basenames differ,
++#    so the real source data is transferred.
++setup('new.dat', 'old.dat')
++proc = run('--detect-moved')
++if 'found renamed' in proc.stdout:
++    test_fail(f"--detect-moved accepted a non-basename match:\n{proc.stdout}")
++assert_same(DST / 'new.dat', SRC / 'new.dat', label='detect-moved (no match)')
++
++# 3. --detect-moved does adopt a same-basename match from another directory.
++rmtree(SRC)
++rmtree(DST)
++makepath(SRC, DST / 'sub')
++make_data_file(SRC / 'same.dat', SIZE)
++(DST / 'sub' / 'same.dat').write_bytes(b'Y' * SIZE)
++shutil.copystat(SRC / 'same.dat', DST / 'sub' / 'same.dat')
++proc = run('--detect-moved')
++if 'found renamed: sub/same.dat => same.dat' not in proc.stdout:
++    test_fail(f"--detect-moved missed the same-basename match:\n{proc.stdout}")
++if literal_bytes(proc.stdout) != 0:
++    test_fail(f"--detect-moved did not adopt the basis:\n{proc.stdout}")
++if (DST / 'same.dat').read_bytes() != b'Y' * SIZE:
++    test_fail('--detect-moved did not adopt the staged basis contents')
++
++# 4. The lax options conflict with --inplace just like the safe option.
++setup('new.dat', 'old.dat')
++for opt in ('--detect-renamed-lax', '--detect-moved'):
++    proc = run_rsync('-a', opt, '--inplace', f'{SRC}/', f'{DST}/',
++                     check=False, capture_output=True)
++    if proc.returncode == 0:
++        test_fail(f"{opt} --inplace should be rejected")
++    if opt.lstrip('-') not in proc.stdout + proc.stderr:
++        test_fail(f"conflict error should name {opt}:\n{proc.stdout}{proc.stderr}")
++
++print('detect-renamed-lax: lax and moved variants verified')
+diff --git a/testsuite/detect-renamed_test.py b/testsuite/detect-renamed_test.py
+new file mode 100644
+index 0000000..89091b3
+--- /dev/null
++++ b/testsuite/detect-renamed_test.py
+@@ -0,0 +1,116 @@
++#!/usr/bin/env python3
++"""Tests for the --detect-renamed option.
++
++A file that was renamed on the sending side is still present on the receiving
++side under its old name.  With --detect-renamed rsync must find that file,
++hard-link it into its partial-dir as an alternate basis, and use the delta
++algorithm to construct the new file (instead of sending the whole file).
++
++The important safety property is that the rename scan must never delete
++anything by itself: without --delete, extraneous destination files (including
++the old copy) must survive the transfer.
++"""
++
++import re
++import shutil
++
++from rsyncfns import (
++    SCRATCHDIR, assert_not_exists, assert_same, make_data_file, makepath,
++    rmtree, run_rsync, test_fail,
++)
++
++SRC = SCRATCHDIR / 'detect-renamed-src'
++DST = SCRATCHDIR / 'detect-renamed-dst'
++NAME = 'big.dat'
++OLD = 'moved-away.dat'
++SIZE = 200_000
++
++
++def setup():
++    rmtree(SRC)
++    rmtree(DST)
++    makepath(SRC, DST)
++    make_data_file(SRC / NAME, SIZE)
++    shutil.copy2(SRC / NAME, DST / OLD)
++
++
++def literal_bytes(out):
++    m = re.search(r'Literal data:\s*([\d,]+)', out)
++    if not m:
++        test_fail(f"could not parse --stats output:\n{out}")
++    return int(m.group(1).replace(',', ''))
++
++
++def run(*opts):
++    return run_rsync('-a', '--no-whole-file', *opts, '--stats', '-vv',
++                     f'{SRC}/', f'{DST}/', capture_output=True)
++
++
++# 1. The rename is found, the delta does no literal I/O, and the result is
++#    byte-identical.  The staging directory must be cleaned up afterwards.
++setup()
++proc = run('--detect-renamed')
++want = f'found renamed: {OLD} => {NAME}'
++if want not in proc.stdout:
++    test_fail(f"--detect-renamed did not report the rename; output:\n{proc.stdout}")
++if literal_bytes(proc.stdout) != 0:
++    test_fail(f"--detect-renamed did not use the alternate basis "
++              f"(expected 0 literal bytes):\n{proc.stdout}")
++assert_same(DST / NAME, SRC / NAME, label='renamed file')
++assert_not_exists(DST / '.~tmp~', label='leftover staging dir')
++assert_same(DST / OLD, SRC / NAME, label='old copy must stay without --delete')
++
++# 2. An unrelated destination file must not be deleted by the rename scan.
++setup()
++(DST / 'unrelated.txt').write_text('this file is not part of the transfer\n')
++unrelated_mtime = (DST / 'unrelated.txt').stat().st_mtime_ns
++run('--detect-renamed')
++if not (DST / 'unrelated.txt').is_file():
++    test_fail('the rename scan deleted an unrelated destination file')
++if (DST / 'unrelated.txt').stat().st_mtime_ns != unrelated_mtime:
++    test_fail('the rename scan modified an unrelated destination file')
++
++# 3. With --delete the normal deletion semantics still apply, and the staged
++#    basis remains usable until the new file is complete.
++setup()
++(DST / 'unrelated.txt').write_text('delete me\n')
++proc = run('--detect-renamed', '--delete')
++if want not in proc.stdout:
++    test_fail(f"rename not detected with --delete:\n{proc.stdout}")
++if literal_bytes(proc.stdout) != 0:
++    test_fail(f"rename basis unused with --delete:\n{proc.stdout}")
++assert_same(DST / NAME, SRC / NAME, label='renamed file with --delete')
++assert_not_exists(DST / OLD, label='old copy should be deleted')
++assert_not_exists(DST / 'unrelated.txt', label='extraneous file should be deleted')
++assert_not_exists(DST / '.~tmp~', label='leftover staging dir')
++
++# 4. --checksum uses file-list checksums rather than mtimes for matching.
++setup()
++proc = run('--detect-renamed', '--checksum')
++if want not in proc.stdout:
++    test_fail(f"rename not detected with --checksum:\n{proc.stdout}")
++if literal_bytes(proc.stdout) != 0:
++    test_fail(f"rename basis unused with --checksum:\n{proc.stdout}")
++assert_same(DST / NAME, SRC / NAME, label='renamed file with --checksum')
++
++# 5. The option conflicts with --inplace (it needs a staging directory).
++setup()
++proc = run_rsync('-a', '--detect-renamed', '--inplace',
++                 f'{SRC}/', f'{DST}/', check=False, capture_output=True)
++if proc.returncode == 0:
++    test_fail('--detect-renamed --inplace should be rejected')
++out = proc.stdout + proc.stderr
++if 'detect-renamed' not in out:
++    test_fail(f"conflict error should name --detect-renamed:\n{out}")
++
++# 6. Sanity: without the option there is no rename message and a full
++#    transfer takes place.
++setup()
++proc = run()
++if 'found renamed' in proc.stdout:
++    test_fail(f"rename reported without --detect-renamed:\n{proc.stdout}")
++if literal_bytes(proc.stdout) == 0:
++    test_fail(f"unexpected delta without --detect-renamed:\n{proc.stdout}")
++assert_same(DST / NAME, SRC / NAME, label='plain transfer')
++
++print('detect-renamed: alternate-basis rename detection and safety verified')
