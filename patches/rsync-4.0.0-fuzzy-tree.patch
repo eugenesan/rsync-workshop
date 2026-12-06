@@ -1,4 +1,4 @@
-From b19d621864fc3e1df31fb668ddae6e65f1c3a9e9 Mon Sep 17 00:00:00 2001
+From 697014dcd4ec6ab20f1cc01095fe4468d29d3c80 Mon Sep 17 00:00:00 2001
 From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
 Date: Wed, 2 Dec 2026 13:26:05 -0700
 Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
@@ -120,10 +120,10 @@ index 46363d1e..785f8c9f 100644
  DAEMON_OBJ = params.o loadparm.o clientserver.o access.o connection.o authenticate.o
  popt_OBJS= popt/popt.o  popt/poptconfig.o \
 diff --git a/NEWS.md b/NEWS.md
-index 2590b8df..0077ad57 100644
+index 151065c4..85b8cc60 100644
 --- a/NEWS.md
 +++ b/NEWS.md
-@@ -45,6 +45,12 @@
+@@ -50,6 +50,12 @@
    SHA-256 support. Default negotiation is unchanged.
  - Add `--skip-dir-with` to omit source directories marked by a regular file
    in recursive local copies without deletion.
@@ -2434,7 +2434,7 @@ index 606d26f0..762b144d 100644
  				partialptr = NULL;
  			if (!finish_transfer(fname, fnametmp, fnamecmp, partialptr, file, recv_ok, 1))
 diff --git a/rsync.1.md b/rsync.1.md
-index b379e01d..a10c38c8 100644
+index b53bfcb4..d81787a3 100644
 --- a/rsync.1.md
 +++ b/rsync.1.md
 @@ -638,6 +638,7 @@ has its own detailed description later in this manpage.
