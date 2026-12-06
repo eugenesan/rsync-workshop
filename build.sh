@@ -18,9 +18,10 @@
 #   JOBS          parallel make jobs (default 8)
 #   CCACHE_DIR    ccache directory (default $HOME/.cache/ccache)
 #
-# With --deb, the orig tarball is regenerated from the rsync submodule with
+# With --deb, the orig tarball is regenerated from the rsync checkout with
 # git archive, and the debian/ directory is unpacked from the tracked tarball
 # in pkg/.  The resulting source and binary packages are written to build/.
+# The rsync checkout is created by ./setup.sh and is not tracked here.
 
 set -eu
 
@@ -81,7 +82,11 @@ reconstruct() {
         exit 1
     }
     [ -d "$ROOT/rsync/.git" ] || {
-        echo "Missing rsync submodule at $ROOT/rsync" >&2
+        echo "Missing rsync checkout at $ROOT/rsync (run ./setup.sh master or ./setup.sh 3.5.2)" >&2
+        exit 1
+    }
+    git -C "$ROOT/rsync" rev-parse --verify -q "$ARCHIVE_REF^{commit}" >/dev/null || {
+        echo "Missing rsync ref $ARCHIVE_REF in $ROOT/rsync (run ./setup.sh to fetch it)" >&2
         exit 1
     }
     echo "==> regenerating $(basename "$ORIG") from rsync $ARCHIVE_REF"

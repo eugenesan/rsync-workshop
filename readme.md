@@ -17,6 +17,21 @@ receiver already has, and write as little as possible on the receiver.
 - Next: open the upstream pull request from `fuzzy-tree-master-cc`; qt-rsync
   integration.
 
+## Checkout
+
+The rsync source is not tracked by this repository.  Clone it once and
+checkout the branch you want to build:
+
+```sh
+./setup.sh master      # or: ./setup.sh 3.5.2
+```
+
+`setup.sh` clones `git@github.com:eugenesan/rsync.git` into `rsync/` on first
+use, fetches it afterwards, and checks out the requested branch.  Set
+`RSYNC_URL` to use another remote, or `RSYNC_FETCH=0` to skip the fetch.  The
+branch is the source of truth: the workshop repo no longer pins a submodule
+commit.
+
 ## Branches and patches
 
 | Branch | Base | Use |
@@ -296,14 +311,17 @@ Porting started from the 3.1.1 patchset and later used parts of 3.3.0
 ## Layout
 
 ```
-readme.md                  this file
-docs/EXTENSIVE-TESTING-PLAN.md
-patches/rsync-3.5.2/       git-format patch of fuzzy-tree-3.5.2-cc
-patches/rsync-master/      git-format patch of fuzzy-tree-master-cc
-docs/PULL-REQUEST.md       draft description for the upstream pull request
-patches-orig/              historical detect-renamed patches (3.1.1, 3.3.0)
-testing/                   fixture generator and test scripts
-testing/regressions/       reproducers for the first port's defects
+readme.md                       this file
+setup.sh                        clone/fetch the rsync branch into rsync/
+build.sh                        build, test and package driver
+test.sh                         extensive test driver
+patches/rsync-3.5.2-fuzzy-tree.patch
+patches/rsync-4.0.0-fuzzy-tree.patch
+pkg/                            Debian metadata tarballs
+docs/extensive-testing-plan.md
+docs/pull-request.md
+tests/extensive/                fixture, interop and GUI test scripts
+rsync/                          rsync checkout (ignored by this repo)
 ```
 
 ## Building and testing

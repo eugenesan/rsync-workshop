@@ -1,4 +1,0 @@
-[submodule "rsync"]
-	path = rsync
-	url = git@github.com:eugenesan/rsync.git
-	branch = master
