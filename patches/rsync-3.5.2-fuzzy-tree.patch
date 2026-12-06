@@ -1,4 +1,4 @@
-From 7bb4141a9f640e9c298b7d857825db1ac882ff85 Mon Sep 17 00:00:00 2001
+From 0a3c9318d2d492664ff2f300f9aa8956025cef3e Mon Sep 17 00:00:00 2001
 From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
 Date: Thu, 3 Dec 2026 11:51:38 -0700
 Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
@@ -91,7 +91,7 @@ for a deferred basis, and drops DEL_NO_UID_WRITE when a deletion is deferred.
  compat.c                     |    3 +-
  configure.ac                 |    5 +-
  delete.c                     |   12 +-
- fuzzytree.c                  | 1560 ++++++++++++++++++++++++++++++++++
+ fuzzytree.c                  | 1566 ++++++++++++++++++++++++++++++++++
  generator.c                  |  128 ++-
  main.c                       |   13 +-
  options.c                    |   19 +
@@ -102,7 +102,7 @@ for a deferred basis, and drops DEL_NO_UID_WRITE when a deletion is deferred.
  t_stub.c                     |    9 +
  testsuite/fuzzy-tree_test.py |  448 ++++++++++
  util1.c                      |   13 +
- 16 files changed, 2546 insertions(+), 15 deletions(-)
+ 16 files changed, 2552 insertions(+), 15 deletions(-)
  create mode 100644 fuzzytree.c
  create mode 100644 testsuite/fuzzy-tree_test.py
 
@@ -225,10 +225,10 @@ index 83ebb9e2..1756ebc3 100644
  
 diff --git a/fuzzytree.c b/fuzzytree.c
 new file mode 100644
-index 00000000..c21b8b23
+index 00000000..d298b1e1
 --- /dev/null
 +++ b/fuzzytree.c
-@@ -0,0 +1,1560 @@
+@@ -0,0 +1,1566 @@
 +/*
 + * Support for --fuzzy-tree: alternate basis files from anywhere in the
 + * destination tree.
@@ -609,9 +609,14 @@ index 00000000..c21b8b23
 +{
 +	struct dirent *di;
 +	DIR *d;
++	int dir_fd;
 +
 +	if (!(d = fdopendir(dfd))) {
 +		close(dfd);
++		return;
++	}
++	if ((dir_fd = dirfd(d)) < 0) {
++		closedir(d);
 +		return;
 +	}
 +
@@ -631,7 +636,7 @@ index 00000000..c21b8b23
 +		} else
 +			memcpy(path, name, nlen + 1);
 +
-+		if (fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) < 0)
++		if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0)
 +			continue;
 +
 +		if (S_ISDIR(st.st_mode)) {
@@ -640,7 +645,7 @@ index 00000000..c21b8b23
 +				continue;
 +			if (daemon_excluded(path, 1))
 +				continue;
-+			sub = openat(dirfd(d), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++			sub = openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
 +			if (sub >= 0)
 +				walk_dir(sub, path, len);
 +		} else if (S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -1039,7 +1044,8 @@ index 00000000..c21b8b23
 +{
 +	int j;
 +
-+	qsort(pairs, pair_cnt, sizeof pairs[0], cmp_pairs);
++	if (pair_cnt)
++		qsort(pairs, pair_cnt, sizeof pairs[0], cmp_pairs);
 +	for (j = 0; j < pair_cnt; j++) {
 +		struct ft_pair *p = &pairs[j];
 +		struct ft_cand *c = &cands[p->cand];

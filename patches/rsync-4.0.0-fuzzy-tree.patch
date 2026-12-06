@@ -1,4 +1,4 @@
-From a221323744b82ac8c7ef774a34958d1e11687564 Mon Sep 17 00:00:00 2001
+From 07d0a39c03840d0588441ba46d4b3a5f16637f1f Mon Sep 17 00:00:00 2001
 From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
 Date: Wed, 2 Dec 2026 13:26:05 -0700
 Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
@@ -86,28 +86,28 @@ file writable and the next run would report a spurious .f...p..... change.
 Unlinking needs no write permission, so the delete path now skips that chmod
 for a deferred basis, and drops DEL_NO_UID_WRITE when a deletion is deferred.
 ---
- Makefile.in                            |    2 +-
+ Makefile.in                            |   10 +-
  NEWS.md                                |    6 +
  compat.c                               |    3 +-
  configure.ac                           |    5 +-
  delete.c                               |   15 +-
- fuzzytree.c                            | 1558 ++++++++++++++++++++++++
+ fuzzytree.c                            | 1564 ++++++++++++++++++++++++
  generator.c                            |  128 +-
  main.c                                 |   13 +-
  options.c                              |   19 +
- receiver.c                             |  200 ++-
+ receiver.c                             |  198 ++-
  rsync.1.md                             |  110 ++
  rsync.h                                |    4 +
  syscall.c                              |   20 +
- t_stub.c                               |    9 +
+ t_stub.c                               |   11 +
  testsuite/tests/transfer/fuzzy-tree.py |  453 +++++++
  util1.c                                |   13 +
- 16 files changed, 2542 insertions(+), 16 deletions(-)
+ 16 files changed, 2554 insertions(+), 18 deletions(-)
  create mode 100644 fuzzytree.c
  create mode 100644 testsuite/tests/transfer/fuzzy-tree.py
 
 diff --git a/Makefile.in b/Makefile.in
-index 46363d1e..785f8c9f 100644
+index a52aa07f..9b47d827 100644
 --- a/Makefile.in
 +++ b/Makefile.in
 @@ -48,7 +48,7 @@ OBJS1_NO_MAIN=flist.o rsync.o generator.o receiver.o cleanup.o sender.o exclude.
@@ -119,11 +119,33 @@ index 46363d1e..785f8c9f 100644
  OBJS3=progress.o pipe.o niceness.o @MD5_ASM@ @ROLL_SIMD@ @ROLL_ASM@
  DAEMON_OBJ = params.o loadparm.o clientserver.o access.o connection.o authenticate.o
  popt_OBJS= popt/popt.o  popt/poptconfig.o \
+@@ -70,7 +70,7 @@ CHECK_SYMLINKS = testsuite/tests/metadata/chown-fake.py \
+ 	testsuite/tests/transfer/exclude-remote-shell.py
+ 
+ # Objects for CHECK_PROGS to clean
+-CHECK_OBJS=tls.o testrun.o getgroups.o getfsdev.o t_stub.o t_unsafe.o t_chmod_secure.o t_rename_secure.o t_symlink_secure.o t_secure_relpath.o t_acl.o t_hashtable_overflow.o t_iwildmatch.o t_clean_fname.o t_safe_arg.o t_safe_arg_main.o t_fileio_buffer.o fileio-test.o t_byteorder.o t_byteorder_portable.o trimslash.o wildtest.o
++CHECK_OBJS=tls.o testrun.o getgroups.o getfsdev.o t_stub.o t_stub-fileio.o t_unsafe.o t_chmod_secure.o t_rename_secure.o t_symlink_secure.o t_secure_relpath.o t_acl.o t_hashtable_overflow.o t_iwildmatch.o t_clean_fname.o t_safe_arg.o t_safe_arg_main.o t_fileio_buffer.o fileio-test.o t_byteorder.o t_byteorder_portable.o trimslash.o wildtest.o
+ # Compile-only feature-shape checks.
+ CHECK_COMPILE_OBJS=syscall-no-at-fdcwd.o syscall-no-o-directory.o \
+ 	authenticate-no-o-cloexec.o rsync-no-o-cloexec.o clientserver-no-o-directory.o \
+@@ -268,7 +268,11 @@ t_unsafe$(EXEEXT): $(T_UNSAFE_OBJ)
+ fileio-test.o: fileio.c $(HEADERS)
+ 	$(CC) -I. -I$(srcdir) $(CFLAGS) $(CPPFLAGS) -DRSYNC_TEST_FILEIO_WRITE -c $(srcdir)/fileio.c -o $@
+ 
+-T_FILEIO_BUFFER_OBJ = t_fileio_buffer.o fileio-test.o syscall.o util1.o util2.o t_stub.o lib/compat.o lib/snprintf.o lib/wildmatch.o lib/permstring.o
++# fileio-test.o defines the block-tracker functions itself.
++t_stub-fileio.o: t_stub.c $(HEADERS)
++	$(CC) -I. -I$(srcdir) $(CFLAGS) $(CPPFLAGS) -DRSYNC_TEST_NO_BLOCK_TRACKER_STUBS -c $(srcdir)/t_stub.c -o $@
++
++T_FILEIO_BUFFER_OBJ = t_fileio_buffer.o fileio-test.o syscall.o util1.o util2.o t_stub-fileio.o lib/compat.o lib/snprintf.o lib/wildmatch.o lib/permstring.o
+ t_fileio_buffer$(EXEEXT): $(T_FILEIO_BUFFER_OBJ)
+ 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(T_FILEIO_BUFFER_OBJ) $(LIBS)
+ 
 diff --git a/NEWS.md b/NEWS.md
-index 151065c4..85b8cc60 100644
+index 71af2cf7..e115e32d 100644
 --- a/NEWS.md
 +++ b/NEWS.md
-@@ -50,6 +50,12 @@
+@@ -56,6 +56,12 @@
    SHA-256 support. Default negotiation is unchanged.
  - Add `--skip-dir-with` to omit source directories marked by a regular file
    in recursive local copies without deletion.
@@ -137,7 +159,7 @@ index 151065c4..85b8cc60 100644
  ## Bug fixes
  
 diff --git a/compat.c b/compat.c
-index 5aebf29c..561d5e7b 100644
+index 4234e811..be24f859 100644
 --- a/compat.c
 +++ b/compat.c
 @@ -43,6 +43,7 @@ extern int delay_symlinks;
@@ -148,7 +170,7 @@ index 5aebf29c..561d5e7b 100644
  extern int protocol_version;
  extern int protect_args;
  extern int preserve_uid;
-@@ -177,7 +178,7 @@ void set_allow_inc_recurse(void)
+@@ -178,7 +179,7 @@ void set_allow_inc_recurse(void)
  		allow_inc_recurse = 0;
  	else if (!am_sender
  	 && (delete_before || delete_after
@@ -158,20 +180,20 @@ index 5aebf29c..561d5e7b 100644
  	else if (am_server && strchr(client_info, 'i') == NULL)
  		allow_inc_recurse = 0;
 diff --git a/configure.ac b/configure.ac
-index 07ddc54f..2d8821a0 100644
+index 44ba7a9f..2af537d1 100644
 --- a/configure.ac
 +++ b/configure.ac
 @@ -13,7 +13,8 @@ AC_CHECK_HEADERS(poll.h sys/fcntl.h sys/select.h fcntl.h sys/time.h sys/unistd.h
      sys/acl.h acl/libacl.h attr/xattr.h sys/xattr.h sys/extattr.h dl.h \
      popt.h popt/popt.h linux/falloc.h netinet/in_systm.h netgroup.h \
      zlib.h xxhash.h openssl/md4.h openssl/md5.h zstd.h lz4.h sys/file.h \
--    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h)
+-    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h sys/random.h)
 +    sys/resource.h bsd/string.h idn2.h wchar.h linux/ioprio.h sys/syscall.h \
-+    sys/mman.h)
++    sys/random.h sys/mman.h)
  AC_CHECK_HEADERS([netinet/ip.h], [], [], [[#include <netinet/in.h>]])
  AC_HEADER_MAJOR_FIXED
  
-@@ -1064,7 +1065,7 @@ dnl AC_FUNC_MEMCMP
+@@ -1070,7 +1071,7 @@ dnl AC_FUNC_MEMCMP
  
  AC_FUNC_UTIME_NULL
  AC_FUNC_ALLOCA
@@ -179,9 +201,9 @@ index 07ddc54f..2d8821a0 100644
 +AC_CHECK_FUNCS(waitpid mmap wait4 getcwd chown chmod lchmod mknod mkfifo fdopendir \
      getrlimit setrlimit \
      fchmod fstat ftruncate strchr readlink link utime utimes lutimes strftime \
-     chflags getattrlist mktime innetgr linkat mknodat mkfifoat \
+     chflags getattrlist mktime innetgr linkat mknodat mkfifoat fchdir \
 diff --git a/delete.c b/delete.c
-index 024b5fd6..87a6f542 100644
+index 8b67d890..d6b8fb88 100644
 --- a/delete.c
 +++ b/delete.c
 @@ -26,6 +26,7 @@ extern int am_root;
@@ -192,7 +214,7 @@ index 024b5fd6..87a6f542 100644
  extern char *backup_dir;
  extern char *backup_suffix;
  extern int backup_suffix_len;
-@@ -197,7 +198,11 @@ static enum delret delete_dir_contents(char *fname, uint16 flags, BOOL back_up_d
+@@ -226,7 +227,11 @@ static enum delret delete_dir_contents(char *fname, uint16 flags, BOOL back_up_d
  				ret = DR_NOT_EMPTY;
  			continue;
  		}
@@ -205,9 +227,9 @@ index 024b5fd6..87a6f542 100644
  			restore_mode = del_chmod(fname, fp->mode | S_IWUSR) == 0 && back_up;
  		/* Save stack by recursing to ourself directly. */
  		if (S_ISDIR(fp->mode)
-@@ -254,7 +259,13 @@ static enum delret delete_item_with_stat(char *fbuf, uint16 mode, uint16 flags,
- 			fbuf, (int)mode, (int)flags);
- 	}
+@@ -288,7 +293,13 @@ static enum delret delete_item_with_stat(char *fbuf, uint16 mode, uint16 flags,
+ 		return DR_FAILURE;
+ #endif
  
 -	if (flags & DEL_NO_UID_WRITE)
 +	/* A --fuzzy-tree basis (or a directory holding one) is deleted at the
@@ -222,10 +244,10 @@ index 024b5fd6..87a6f542 100644
  	if (S_ISDIR(mode) && !(flags & DEL_DIR_IS_EMPTY)) {
 diff --git a/fuzzytree.c b/fuzzytree.c
 new file mode 100644
-index 00000000..e0bfb092
+index 00000000..c53dbc9e
 --- /dev/null
 +++ b/fuzzytree.c
-@@ -0,0 +1,1558 @@
+@@ -0,0 +1,1564 @@
 +/*
 + * Support for --fuzzy-tree: alternate basis files from anywhere in the
 + * destination tree.
@@ -606,9 +628,14 @@ index 00000000..e0bfb092
 +{
 +	struct dirent *di;
 +	DIR *d;
++	int dir_fd;
 +
 +	if (!(d = fdopendir(dfd))) {
 +		close(dfd);
++		return;
++	}
++	if ((dir_fd = dirfd(d)) < 0) {
++		closedir(d);
 +		return;
 +	}
 +
@@ -628,7 +655,7 @@ index 00000000..e0bfb092
 +		} else
 +			memcpy(path, name, nlen + 1);
 +
-+		if (fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) < 0)
++		if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0)
 +			continue;
 +
 +		if (S_ISDIR(st.st_mode)) {
@@ -637,7 +664,7 @@ index 00000000..e0bfb092
 +				continue;
 +			if (daemon_excluded(path, 1))
 +				continue;
-+			sub = openat(dirfd(d), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++			sub = openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
 +			if (sub >= 0)
 +				walk_dir(sub, path, len);
 +		} else if (S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -1036,7 +1063,8 @@ index 00000000..e0bfb092
 +{
 +	int j;
 +
-+	qsort(pairs, pair_cnt, sizeof pairs[0], cmp_pairs);
++	if (pair_cnt)
++		qsort(pairs, pair_cnt, sizeof pairs[0], cmp_pairs);
 +	for (j = 0; j < pair_cnt; j++) {
 +		struct ft_pair *p = &pairs[j];
 +		struct ft_cand *c = &cands[p->cand];
@@ -1785,10 +1813,10 @@ index 00000000..e0bfb092
 +	}
 +}
 diff --git a/generator.c b/generator.c
-index 104369ac..d6880256 100644
+index 73458122..ccec957e 100644
 --- a/generator.c
 +++ b/generator.c
-@@ -85,6 +85,9 @@ extern int sock_f_out;
+@@ -86,6 +86,9 @@ extern int sock_f_out;
  extern int protocol_version;
  extern int file_total;
  extern int fuzzy_basis;
@@ -1798,7 +1826,7 @@ index 104369ac..d6880256 100644
  extern int always_checksum;
  extern int flist_csum_len;
  extern char *partial_dir;
-@@ -166,7 +169,8 @@ static void handle_skipped_hlink(struct file_struct *file, int itemizing,
+@@ -168,7 +171,8 @@ static void handle_skipped_hlink(struct file_struct *file, int itemizing,
   * for any directory that a deferred symlink replaces. */
  #define EARLY_DELAY_DONE_MSG() (!delay_updates && !defer_symlinks)
  #define EARLY_DELETE_DONE_MSG() \
@@ -1808,7 +1836,7 @@ index 104369ac..d6880256 100644
  
  static int start_delete_delay_temp(void)
  {
-@@ -1498,6 +1502,89 @@ got_nothing_for_ya:
+@@ -1505,6 +1509,89 @@ got_nothing_for_ya:
  	return -1;
  }
  
@@ -1898,7 +1926,7 @@ index 104369ac..d6880256 100644
  /* This is only called for non-regular files.  We return -2 if we've finished
   * handling the file, -3 if we matched one but the destination refused to
   * hard-link it (the caller creates it instead, and must not report it again),
-@@ -1953,6 +2040,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+@@ -1973,6 +2060,8 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
  	static int fresh_link_fallback_flist = -1;
  #endif
  	struct file_struct *fuzzy_file = NULL;
@@ -1907,7 +1935,7 @@ index 104369ac..d6880256 100644
  	int fd = -1;
  	stat_x sx = {0}, real_sx = {0};
  	STRUCT_STAT partial_st;
-@@ -2585,6 +2674,26 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+@@ -2639,6 +2728,26 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
  	} else
  		partialptr = NULL;
  
@@ -1934,7 +1962,7 @@ index 104369ac..d6880256 100644
  	if (statret != 0 && fuzzy_basis) {
  		if (need_fuzzy_dirlist) {
  			const char *dn = file->dirname ? file->dirname : ".";
-@@ -2682,10 +2791,18 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+@@ -2740,10 +2849,18 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
  		statret = 0;
  	}
  
@@ -1954,7 +1982,7 @@ index 104369ac..d6880256 100644
  		if (inplace && make_backups > 0 && fnamecmp_type == FNAMECMP_FNAME) {
  			if (!(back_file = make_file(fname, NULL, NULL, 0, NO_FILTERS)))
  				goto pretend_missing;
-@@ -2768,7 +2885,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+@@ -2837,7 +2954,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
  		if (fnamecmp_type >= FNAMECMP_FUZZY)
  			iflags |= ITEM_XNAME_FOLLOWS;
  		itemize(fnamecmp, file, -1, real_ret, &real_sx, iflags, fnamecmp_type,
@@ -1963,7 +1991,7 @@ index 104369ac..d6880256 100644
  		free_stat_x(&real_sx);
  	}
  
-@@ -2782,7 +2899,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
+@@ -2851,7 +2968,7 @@ static void recv_generator(char *fname, struct file_struct *file, int ndx,
  	if (read_batch)
  		goto cleanup;
  
@@ -1972,7 +2000,7 @@ index 104369ac..d6880256 100644
  		write_sum_head(f_out, NULL);
  	else if (sx.st.st_size <= 0) {
  		write_sum_head(f_out, NULL);
-@@ -3325,6 +3442,9 @@ void generate_files(int f_out, const char *local_name)
+@@ -3395,6 +3512,9 @@ void generate_files(int f_out, const char *local_name)
  		do_delayed_deletions(fbuf);
  	if (delete_after && !solo_file && file_total > 0)
  		do_delete_pass();
@@ -1983,19 +2011,19 @@ index 104369ac..d6880256 100644
  	if (max_delete >= 0 && skipped_deletes) {
  		rprintf(FWARNING,
 diff --git a/main.c b/main.c
-index f110a630..21d11066 100644
+index 62eaad48..cb7bbe50 100644
 --- a/main.c
 +++ b/main.c
-@@ -76,6 +76,8 @@ extern unsigned int curr_dir_len;
- extern int module_id;
+@@ -78,6 +78,8 @@ extern int module_id;
  extern int rsync_port;
  extern int whole_file;
+ extern int stream_source;
 +extern int whole_file_implied;
 +extern int fuzzy_tree;
+ extern struct name_num_item *xfer_sum_nni;
  extern int read_batch;
  extern int write_batch;
- extern int batch_fd;
-@@ -672,8 +674,10 @@ static pid_t do_cmd(char *cmd, char *machine, char *user, char **remote_argv, in
+@@ -675,8 +677,10 @@ static pid_t do_cmd(char *cmd, char *machine, char *user, char **remote_argv, in
  	} else if (local_server) {
  		/* If the user didn't request --[no-]whole-file, force
  		 * it on, but only if we're not batch processing. */
@@ -2007,7 +2035,7 @@ index f110a630..21d11066 100644
  		set_allow_inc_recurse();
  		pid = local_child(argc, args, f_in_p, f_out_p, child_main);
  #ifdef ICONV_CONST
-@@ -1057,6 +1061,11 @@ static int do_recv(int f_in, int f_out, char *local_name)
+@@ -1065,6 +1069,11 @@ static int do_recv(int f_in, int f_out, char *local_name)
  		match_hard_links(first_flist);
  #endif
  
@@ -2019,7 +2047,7 @@ index f110a630..21d11066 100644
  	if (fd_pair(error_pipe) < 0) {
  		rsyserr(FERROR, errno, "pipe failed in do_recv");
  		exit_cleanup(RERR_IPC);
-@@ -1151,6 +1160,8 @@ static int do_recv(int f_in, int f_out, char *local_name)
+@@ -1159,6 +1168,8 @@ static int do_recv(int f_in, int f_out, char *local_name)
  		send_msg(MSG_STATS, (char*)&stats.total_read, sizeof stats.total_read, 0);
  		if (protocol_version >= 33) {
  			char b[8];
@@ -2029,7 +2057,7 @@ index f110a630..21d11066 100644
  			send_msg(MSG_BLOCK_STATS, b, sizeof b, 0);
  		}
 diff --git a/options.c b/options.c
-index 4f26fc99..5d4fb232 100644
+index 22b9fe92..79bf0640 100644
 --- a/options.c
 +++ b/options.c
 @@ -48,6 +48,7 @@ int make_backups = 0;
@@ -2040,7 +2068,7 @@ index 4f26fc99..5d4fb232 100644
  
  int append_mode = 0;
  int keep_dirlinks = 0;
-@@ -143,6 +144,7 @@ int time_only = 0;
+@@ -149,6 +150,7 @@ int time_only = 0;
  int daemon_bwlimit = 0;
  int bwlimit = 0;
  int fuzzy_basis = 0;
@@ -2048,7 +2076,7 @@ index 4f26fc99..5d4fb232 100644
  size_t bwlimit_writemax = 0;
  int ignore_existing = 0;
  int ignore_non_existing = 0;
-@@ -791,6 +793,8 @@ static struct poptOption long_options[] = {
+@@ -807,6 +809,8 @@ static struct poptOption long_options[] = {
    {"fuzzy",           'y', POPT_ARG_NONE,   0, 'y', 0, 0 },
    {"no-fuzzy",         0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
    {"no-y",             0,  POPT_ARG_VAL,    &fuzzy_basis, 0, 0, 0 },
@@ -2057,7 +2085,7 @@ index 4f26fc99..5d4fb232 100644
    {"compress",        'z', POPT_ARG_NONE,   0, 'z', 0, 0 },
    {"old-compress",     0,  POPT_ARG_NONE,   0, OPT_OLD_COMPRESS, 0, 0 },
    {"new-compress",     0,  POPT_ARG_NONE,   0, OPT_NEW_COMPRESS, 0, 0 },
-@@ -2435,6 +2439,14 @@ int parse_arguments(int *argc_p, const char ***argv_p)
+@@ -2564,6 +2568,14 @@ int parse_arguments(int *argc_p, const char ***argv_p)
  			"--write-batch and --read-batch can not be used together\n");
  		goto cleanup;
  	}
@@ -2072,7 +2100,7 @@ index 4f26fc99..5d4fb232 100644
  	if (write_batch > 0 || read_batch) {
  		if (am_server) {
  			rprintf(FINFO,
-@@ -2775,6 +2787,11 @@ int parse_arguments(int *argc_p, const char ***argv_p)
+@@ -2904,6 +2916,11 @@ int parse_arguments(int *argc_p, const char ***argv_p)
  	}
  
  	if (append_mode) {
@@ -2084,7 +2112,7 @@ index 4f26fc99..5d4fb232 100644
  		if (whole_file > 0) {
  			snprintf(err_buf, sizeof err_buf,
  				 "--append cannot be used with --whole-file\n");
-@@ -3312,6 +3329,8 @@ void server_options(char **args, int *argc_p)
+@@ -3451,6 +3468,8 @@ void server_options(char **args, int *argc_p)
  			ADD_SERVER_ARG("--super");
  		if (size_only)
  			ADD_SERVER_ARG("--size-only");
@@ -2094,7 +2122,7 @@ index 4f26fc99..5d4fb232 100644
  			ADD_SERVER_ARG("--stats");
  	} else {
 diff --git a/receiver.c b/receiver.c
-index 606d26f0..762b144d 100644
+index 30fa5a87..1d24ac30 100644
 --- a/receiver.c
 +++ b/receiver.c
 @@ -21,6 +21,7 @@
@@ -2105,7 +2133,7 @@ index 606d26f0..762b144d 100644
  
  extern int dry_run;
  extern int do_xfers;
-@@ -72,6 +73,8 @@ extern struct file_list *cur_flist, *first_flist, *dir_flist;
+@@ -73,6 +74,8 @@ extern struct file_list *cur_flist, *first_flist, *dir_flist;
  extern filter_rule_list daemon_filter_list;
  extern OFF_T preallocated_len;
  extern int fuzzy_basis;
@@ -2114,7 +2142,7 @@ index 606d26f0..762b144d 100644
  
  extern struct name_num_item *xfer_sum_nni;
  extern int xfer_sum_len;
-@@ -84,6 +87,10 @@ static int phase = 0, redoing = 0;
+@@ -85,6 +88,10 @@ static int phase = 0, redoing = 0;
  static flist_ndx_list batch_redo_list;
  /* This is non-0 when we are updating the basis file or an identical copy: */
  static int updating_basis_or_equiv;
@@ -2125,7 +2153,7 @@ index 606d26f0..762b144d 100644
  
  #define TMPNAME_SUFFIX ".XXXXXX"
  #define TMPNAME_SUFFIX_LEN ((int)sizeof TMPNAME_SUFFIX - 1)
-@@ -487,6 +494,22 @@ int open_tmpfile(char *fnametmp, const char *fname, struct file_struct *file)
+@@ -488,6 +495,22 @@ int open_tmpfile(char *fnametmp, const char *fname, struct file_struct *file)
  	return fd;
  }
  
@@ -2146,9 +2174,9 @@ index 606d26f0..762b144d 100644
 +}
 +
  static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
- 			const char *fname, int fd, struct file_struct *file, int inplace_sizing)
- {
-@@ -500,12 +523,15 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 			const char *fname, int fd, struct file_struct *file, int inplace_sizing,
+ 			int output_is_device)
+@@ -502,12 +525,15 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
  	char *data;
  	int32 i;
  	char *map = NULL;
@@ -2165,7 +2193,7 @@ index 606d26f0..762b144d 100644
  		/* Try to preallocate enough space for file's eventual length.  Can
  		 * reduce fragmentation on filesystems like ext4, xfs, and NTFS. */
  		if ((preallocated_len = do_fallocate(fd, 0, total_size)) < 0)
-@@ -535,6 +561,8 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+@@ -538,6 +564,8 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
  	} else
  		mapbuf = NULL;
  
@@ -2174,7 +2202,7 @@ index 606d26f0..762b144d 100644
  	sum_init(xfer_sum_nni, checksum_seed);
  
  	if (append_mode > 0) {
-@@ -592,6 +620,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+@@ -595,6 +623,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
  
  			sum_update(data, i);
  
@@ -2186,7 +2214,7 @@ index 606d26f0..762b144d 100644
  			if (fd != -1 && write_file(fd, 0, offset, data, i) != i)
  				goto report_write_error;
  			offset += i;
-@@ -646,6 +679,13 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+@@ -649,6 +682,13 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
  				updating_basis_or_equiv && offset == offset2 ? " (seek)" : "");
  		}
  
@@ -2200,7 +2228,7 @@ index 606d26f0..762b144d 100644
  		if (mapbuf) {
  			map = map_ptr(mapbuf,offset2,len);
  
-@@ -653,6 +693,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+@@ -656,6 +696,11 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
  			sum_update(map, len);
  		}
  
@@ -2212,10 +2240,10 @@ index 606d26f0..762b144d 100644
  		if (updating_basis_or_equiv) {
  			if (offset == offset2 && fd != -1) {
  				if (skip_matched(fd, offset, map, len) < 0)
-@@ -666,6 +711,25 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
- 		offset += len;
+@@ -673,6 +718,24 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+ 		rprintf(FERROR, "FIFO output length differs from the declared stream size\n");
+ 		exit_cleanup(RERR_FILEIO);
  	}
- 
 +	if (unwritten) {
 +		/* Every block matched in place.  If that is the whole basis and
 +		 * the checksum verifies, nothing needs writing at all: the
@@ -2234,11 +2262,10 @@ index 606d26f0..762b144d 100644
 +		if (write_verified(fd, mapbuf, offset) < 0)
 +			goto report_write_error;
 +	}
-+
+ 
  	if (fd != -1 && offset > 0) {
  		if (sparse_files > 0) {
- 			if (sparse_end(fd, offset, updating_basis_or_equiv) != 0)
-@@ -709,6 +773,64 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
+@@ -720,6 +783,64 @@ static int receive_data(int f_in, char *fname_r, int fd_r, OFF_T size_r,
  }
  
  
@@ -2302,18 +2329,18 @@ index 606d26f0..762b144d 100644
 +
  static void discard_receive_data(int f_in, struct file_struct *file)
  {
- 	receive_data(f_in, NULL, -1, 0, NULL, -1, file, 0);
-@@ -855,7 +977,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 	receive_data(f_in, NULL, -1, 0, NULL, -1, file, 0, 0);
+@@ -866,7 +987,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
  #ifdef SUPPORT_ACLS
  	const char *parent_dirname = "";
  #endif
 -	int ndx, recv_ok, one_inplace, write_to_device;
 +	int ndx, recv_ok, one_inplace, write_to_device, cloned_basis, tree_linked;
 +	const char *tree_basis;
- 	mode_t write_devices_saved_mode = 0;
  
  	reset_basis_parent_cache();
-@@ -1041,6 +1164,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 
+@@ -1052,6 +1174,8 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
  		}
  
  		partialptr = partial_dir ? partial_dir_fname(fname) : fname;
@@ -2322,7 +2349,7 @@ index 606d26f0..762b144d 100644
  
  		if (protocol_version >= 29) {
  			switch (fnamecmp_type) {
-@@ -1054,6 +1179,15 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+@@ -1065,6 +1189,15 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
  				fnamecmp = get_backup_name(fname);
  				break;
  			case FNAMECMP_FUZZY:
@@ -2338,8 +2365,8 @@ index 606d26f0..762b144d 100644
  				if (fuzzy_basis == 0) {
  					rprintf(FERROR_XFER, "rsync: refusing malicious fuzzy operation for %s\n", xname);
  					exit_cleanup(RERR_PROTOCOL);
-@@ -1131,7 +1265,12 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
- 			int bdfd;
+@@ -1155,7 +1288,12 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 			const char *basis_leaf;
  			BOOL backup_basis = fnamecmp_type == FNAMECMP_BACKUP && inplace && make_backups > 0;
  
 -			if (backup_basis && !begin_backup_read())
@@ -2352,7 +2379,7 @@ index 606d26f0..762b144d 100644
  				fd1 = -1;
  			else if (backup_basis && backup_dir)
  				fd1 = open_backup_basis(fnamecmp);
-@@ -1304,11 +1443,35 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+@@ -1328,11 +1466,35 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
  					full_fname(fnametmp));
  			} else if (updating_basis_or_equiv)
  				cleanup_set(NULL, NULL, file, fd1, fd2);
@@ -2388,9 +2415,9 @@ index 606d26f0..762b144d 100644
  		}
  
  		if (fd2 == -1) {
-@@ -1339,8 +1502,29 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
- 			file->mode = S_IFBLK | (file->mode & ACCESSPERMS);
- 		}
+@@ -1352,9 +1514,29 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 		else if (!am_server && INFO_GTE(NAME, 1) && INFO_EQ(PROGRESS, 1))
+ 			rprintf(FINFO, "%s\n", fname);
  
 +		/* --fuzzy-tree: a tree basis that can take the new file's place
 +		 * is verified first, and written out only if it differs. */
@@ -2400,9 +2427,9 @@ index 606d26f0..762b144d 100644
 +			   && tree_attrs_match(tree_basis, file, &st);
 +
  		/* recv file data */
--		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file, inplace || one_inplace);
-+		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file,
-+				       inplace || one_inplace || cloned_basis);
+ 		recv_ok = receive_data(f_in, fnamecmp, fd1, st.st_size, fname, fd2, file,
+-				inplace || one_inplace, write_to_device);
++				       inplace || one_inplace || cloned_basis, write_to_device);
 +		verify_link = 0;
 +		tree_linked = 0;
 +		if (verified_same) {
@@ -2416,29 +2443,29 @@ index 606d26f0..762b144d 100644
 +					tree_basis, fname, tree_linked ? "link" : "copy");
 +			}
 +		}
+ 		if (stream_source && recv_ok <= 0) {
+ 			rprintf(FERROR, "FIFO transfer of %s failed verification and cannot be retried\n",
+ 				full_fname(fname));
+@@ -1399,7 +1581,13 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
+ 		if (stream_source)
+ 			cleanup_set(fnametmp, NULL, file, -1, -1);
  
- 		if (write_to_device) {
- 			file->mode = write_devices_saved_mode;
-@@ -1359,7 +1543,13 @@ int recv_files(int f_in, int f_out, char *local_name, int placement_fd)
- 			exit_cleanup(RERR_FILEIO);
- 		}
- 
--		if ((recv_ok && (!delay_updates || !partialptr)) || inplace) {
+-		if ((recv_ok > 0 && (!delay_updates || !partialptr)) || inplace) {
 +		if (tree_linked) {
 +			/* The basis now has the new name: drop the unused
 +			 * temporary file. */
 +			do_unlink_at(fnametmp);
 +			if (atimes_ndx)
 +				set_file_attrs(fname, file, NULL, NULL, 0);
-+		} else if ((recv_ok && (!delay_updates || !partialptr)) || inplace) {
++		} else if ((recv_ok > 0 && (!delay_updates || !partialptr)) || inplace) {
  			if (partialptr == fname)
  				partialptr = NULL;
  			if (!finish_transfer(fname, fnametmp, fnamecmp, partialptr, file, recv_ok, 1))
 diff --git a/rsync.1.md b/rsync.1.md
-index b53bfcb4..847dee55 100644
+index b6c620ea..6d634e98 100644
 --- a/rsync.1.md
 +++ b/rsync.1.md
-@@ -638,6 +638,7 @@ has its own detailed description later in this manpage.
+@@ -643,6 +643,7 @@ has its own detailed description later in this manpage.
  --modify-window=NUM, -@  set the accuracy for mod-time comparisons
  --temp-dir=DIR, -T       create temporary files in directory DIR
  --fuzzy, -y              find similar file for basis if no dest file
@@ -2446,7 +2473,7 @@ index b53bfcb4..847dee55 100644
  --compare-dest=DIR       also compare destination files relative to DIR
  --copy-dest=DIR          ... and include copies of unchanged files
  --link-dest=DIR          hardlink to files in DIR when unchanged
-@@ -3023,6 +3024,115 @@ sign) if you want the local shell to expand it.
+@@ -3121,6 +3122,115 @@ sign) if you want the local shell to expand it.
      potential fuzzy-match files, so either use [`--delete-after`](#opt) or
      specify some filename exclusions if you need to prevent this.
  
@@ -2563,10 +2590,10 @@ index b53bfcb4..847dee55 100644
  
      This option instructs rsync to use _DIR_ on the destination machine as an
 diff --git a/rsync.h b/rsync.h
-index f1cf0ed7..df56aeb7 100644
+index 17862374..d117d52c 100644
 --- a/rsync.h
 +++ b/rsync.h
-@@ -333,6 +333,10 @@ enum filetype {
+@@ -335,6 +335,10 @@ enum filetype {
  
  #define DEL_MAKE_ROOM (DEL_FOR_FILE|DEL_FOR_DIR|DEL_FOR_SYMLINK|DEL_FOR_DEVICE|DEL_FOR_SPECIAL)
  
@@ -2578,10 +2605,10 @@ index f1cf0ed7..df56aeb7 100644
  	DR_SUCCESS = 0, DR_FAILURE, DR_AT_LIMIT, DR_NOT_EMPTY
  };
 diff --git a/syscall.c b/syscall.c
-index 437ba5fb..bd96c3fc 100644
+index 77abb319..4ce348e3 100644
 --- a/syscall.c
 +++ b/syscall.c
-@@ -2900,6 +2900,26 @@ int do_lstat_at(const char *path, STRUCT_STAT *st)
+@@ -2815,6 +2815,26 @@ int do_lstat_at(const char *path, STRUCT_STAT *st)
  #endif
  }
  
@@ -2609,7 +2636,7 @@ index 437ba5fb..bd96c3fc 100644
  {
  #ifdef USE_STAT64_FUNCS
 diff --git a/t_stub.c b/t_stub.c
-index 20427293..e04cf489 100644
+index cc3beb7e..31fb3c55 100644
 --- a/t_stub.c
 +++ b/t_stub.c
 @@ -23,6 +23,7 @@
@@ -2620,11 +2647,12 @@ index 20427293..e04cf489 100644
  int am_daemon = 0;
  int am_chrooted = 0;
  int insecure_links = 0;
-@@ -133,3 +134,11 @@ filter_rule_list daemon_filter_list;
+@@ -134,3 +135,13 @@ filter_rule_list daemon_filter_list;
  {
  	return cst ? 0 : 0;
  }
 +
++#ifndef RSYNC_TEST_NO_BLOCK_TRACKER_STUBS
 + void reset_block_tracker(void)
 +{
 +}
@@ -2632,6 +2660,7 @@ index 20427293..e04cf489 100644
 + void track_block_touches(UNUSED(int f), UNUSED(OFF_T offset), UNUSED(int32 len))
 +{
 +}
++#endif
 diff --git a/testsuite/tests/transfer/fuzzy-tree.py b/testsuite/tests/transfer/fuzzy-tree.py
 new file mode 100644
 index 00000000..f04e6779
@@ -3092,7 +3121,7 @@ index 00000000..f04e6779
 +
 +print('fuzzy-tree: links, copies, delta bases, deferral and safety verified')
 diff --git a/util1.c b/util1.c
-index 9a5580f5..03e7315f 100644
+index b448f4fc..eba37e3a 100644
 --- a/util1.c
 +++ b/util1.c
 @@ -29,6 +29,7 @@
