@@ -1,4 +1,4 @@
-From 312799e42858fe812542b927fdb4efa7e4d3aecd Mon Sep 17 00:00:00 2001
+From d656be746e689539382e7e09821bd05515651790 Mon Sep 17 00:00:00 2001
 From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
 Date: Thu, 3 Dec 2026 11:51:38 -0700
 Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
@@ -91,18 +91,18 @@ for a deferred basis, and drops DEL_NO_UID_WRITE when a deletion is deferred.
  compat.c                     |    3 +-
  configure.ac                 |    5 +-
  delete.c                     |   12 +-
- fuzzytree.c                  | 1559 ++++++++++++++++++++++++++++++++++
+ fuzzytree.c                  | 1560 ++++++++++++++++++++++++++++++++++
  generator.c                  |  128 ++-
  main.c                       |   13 +-
  options.c                    |   19 +
  receiver.c                   |  200 ++++-
- rsync.1.md                   |   95 +++
+ rsync.1.md                   |   96 +++
  rsync.h                      |    4 +
  syscall.c                    |   20 +
  t_stub.c                     |    9 +
  testsuite/fuzzy-tree_test.py |  448 ++++++++++
  util1.c                      |   13 +
- 16 files changed, 2530 insertions(+), 15 deletions(-)
+ 16 files changed, 2532 insertions(+), 15 deletions(-)
  create mode 100644 fuzzytree.c
  create mode 100644 testsuite/fuzzy-tree_test.py
 
@@ -225,10 +225,10 @@ index 83ebb9e2..1756ebc3 100644
  
 diff --git a/fuzzytree.c b/fuzzytree.c
 new file mode 100644
-index 00000000..994bc427
+index 00000000..c21b8b23
 --- /dev/null
 +++ b/fuzzytree.c
-@@ -0,0 +1,1559 @@
+@@ -0,0 +1,1560 @@
 +/*
 + * Support for --fuzzy-tree: alternate basis files from anywhere in the
 + * destination tree.
@@ -285,9 +285,10 @@ index 00000000..994bc427
 + * any data transfer.  Any other match becomes a read-only delta basis; old
 + * files are never modified.  A delta basis that turns out to hold exactly
 + * the new data is hard-linked by the receiver when an exact match would
-+ * have been (see fuzzy_tree_verify_link()), so nothing is written.  Extraneous candidates in use stay in place
-+ * until the transfer is over: their deletion (or that of a directory
-+ * holding them) is deferred to the end of the run.
++ * have been (see fuzzy_tree_verify_link()), so nothing is written.
++ * Extraneous candidates in use stay in place until the transfer is over:
++ * their deletion (or that of a directory holding them) is deferred to the
++ * end of the run.
 + */
 +
 +#include "rsync.h"
@@ -2439,7 +2440,7 @@ index 3a623cd6..86a24e2b 100644
  				partialptr = NULL;
  			if (!finish_transfer(fname, fnametmp, fnamecmp, partialptr, file, recv_ok, 1))
 diff --git a/rsync.1.md b/rsync.1.md
-index e447ed3e..edd7d6a8 100644
+index e447ed3e..dec71e25 100644
 --- a/rsync.1.md
 +++ b/rsync.1.md
 @@ -634,6 +634,7 @@ has its own detailed description later in this manpage.
@@ -2450,7 +2451,7 @@ index e447ed3e..edd7d6a8 100644
  --compare-dest=DIR       also compare destination files relative to DIR
  --copy-dest=DIR          ... and include copies of unchanged files
  --link-dest=DIR          hardlink to files in DIR when unchanged
-@@ -2902,6 +2903,100 @@ sign) if you want the local shell to expand it.
+@@ -2902,6 +2903,101 @@ sign) if you want the local shell to expand it.
      potential fuzzy-match files, so either use [`--delete-after`](#opt) or
      specify some filename exclusions if you need to prevent this.
  
@@ -2546,7 +2547,8 @@ index e447ed3e..edd7d6a8 100644
 +    Incremental recursion is disabled, since the whole file list is needed to
 +    choose a basis.  This option cannot be used with [`--append`](#opt),
 +    [`--read-batch`](#opt) or [`--write-batch`](#opt).  A remote receiver
-+    must support this option.
++    must support this option.  Use `--no-fuzzy-tree` to turn it off again
++    (the default).
 +
  0.  `--compare-dest=DIR`
  
