@@ -1,4 +1,4 @@
-From d656be746e689539382e7e09821bd05515651790 Mon Sep 17 00:00:00 2001
+From 8dde6f2d12d6fc2ec7d8c2cfe3e7390f1f03f42d Mon Sep 17 00:00:00 2001
 From: "Eugene San (eugenesan)" <eugenesan@gmail.com>
 Date: Thu, 3 Dec 2026 11:51:38 -0700
 Subject: [PATCH] Add --fuzzy-tree: find a basis anywhere in the destination
@@ -96,13 +96,13 @@ for a deferred basis, and drops DEL_NO_UID_WRITE when a deletion is deferred.
  main.c                       |   13 +-
  options.c                    |   19 +
  receiver.c                   |  200 ++++-
- rsync.1.md                   |   96 +++
+ rsync.1.md                   |  108 +++
  rsync.h                      |    4 +
  syscall.c                    |   20 +
  t_stub.c                     |    9 +
  testsuite/fuzzy-tree_test.py |  448 ++++++++++
  util1.c                      |   13 +
- 16 files changed, 2532 insertions(+), 15 deletions(-)
+ 16 files changed, 2544 insertions(+), 15 deletions(-)
  create mode 100644 fuzzytree.c
  create mode 100644 testsuite/fuzzy-tree_test.py
 
@@ -2440,7 +2440,7 @@ index 3a623cd6..86a24e2b 100644
  				partialptr = NULL;
  			if (!finish_transfer(fname, fnametmp, fnamecmp, partialptr, file, recv_ok, 1))
 diff --git a/rsync.1.md b/rsync.1.md
-index e447ed3e..dec71e25 100644
+index e447ed3e..380ff098 100644
 --- a/rsync.1.md
 +++ b/rsync.1.md
 @@ -634,6 +634,7 @@ has its own detailed description later in this manpage.
@@ -2451,7 +2451,7 @@ index e447ed3e..dec71e25 100644
  --compare-dest=DIR       also compare destination files relative to DIR
  --copy-dest=DIR          ... and include copies of unchanged files
  --link-dest=DIR          hardlink to files in DIR when unchanged
-@@ -2902,6 +2903,101 @@ sign) if you want the local shell to expand it.
+@@ -2902,6 +2903,113 @@ sign) if you want the local shell to expand it.
      potential fuzzy-match files, so either use [`--delete-after`](#opt) or
      specify some filename exclusions if you need to prevent this.
  
@@ -2537,6 +2537,18 @@ index e447ed3e..dec71e25 100644
 +    holding one) is removed at the end of the transfer instead.  Daemon
 +    exclude rules are honored, and a daemon only creates a file from an
 +    identical one when [`--checksum`](#opt) confirms it.
++
++    A basis can be any file in the destination tree, including one that
++    another process is still writing (a live Git repository, a backup tree,
++    or a database).  If such a file changes while it is used, rsync may
++    report "failed verification -- update discarded (will try again)"; the
++    reconstructed file is discarded and the update is retried, so no
++    mismatched data is kept.  Quiescing the destination, or excluding
++    volatile files, avoids the warning.  A source that changes during the
++    transfer can produce the same message with any rsync.  Also do not use
++    this option on a destination that is actively being written: an exact
++    match can be hard-linked with [`--delete`](#opt), and a later in-place
++    write through either name changes both.
 +
 +    This option covers what [`--fuzzy`](#opt) does, so use one or the
 +    other.  If both are given, `--fuzzy` is only tried for files that
